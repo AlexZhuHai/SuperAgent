@@ -3207,18 +3207,21 @@ public class TaskService implements TaskRecovery, com.superagent.core.process.Ru
         // The task's spend: our estimate from its tokens, for every CLI; what the CLI says only where we have no price.
         AtomicReference<BigDecimal> estimated = new AtomicReference<>();
         String cli = task.agentType().cliName();
-        String model = effectiveModel(task);
-        if (selector != null && selector.taskModels() != null) {
+        // On an employee's own computer: their own sign-in, and their usage (v0.4 §7): no company Key is looked for, the
+        // company needn't have one for that CLI at all.
+        java.util.Optional<String> computerOf = personalRuns == null ? java.util.Optional.empty()
+                : personalRuns.ownerOf(task.workspaceDir());
+        // There, a task with no model runs the CLI's own default (as created, see create): no company default stands
+        // in, and the company's task-model list (which may be empty) has nothing to say about it.
+        boolean ownDefault = computerOf.isPresent() && task.model() == null;
+        String model = ownDefault ? null : effectiveModel(task);
+        if (!ownDefault && selector != null && selector.taskModels() != null) {
             var offered = selector.taskModels();
             if (model == null || offered.stream().noneMatch(m -> taskModelMatches(m, model, cli))) {
                 throw new IllegalArgumentException("任务模型 " + (model == null ? "未指定" : model)
                         + " 不在已启用、可运行且允许任务使用的模型列表中，请在 Supported models 配置后重试。");
             }
         }
-        // On an employee's own computer: their own sign-in, and their usage (v0.4 §7): no company Key is looked for, the
-        // company needn't have one for that CLI at all.
-        java.util.Optional<String> computerOf = personalRuns == null ? java.util.Optional.empty()
-                : personalRuns.ownerOf(task.workspaceDir());
         String notHere = computerOf.isPresent() ? com.superagent.worker.hub.PersonalRuns.refusal(runner) : null;
         if (notHere != null) {
             throw new IllegalArgumentException(notHere);
