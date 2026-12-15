@@ -13,6 +13,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 
 /**
@@ -143,6 +144,7 @@ public final class WorkerMain {
                     () -> System.exit(0));
         }
         log.info("SuperAgent Worker {} ({}) connecting to {}", MachineReport.version(), o.name(), o.server());
+        retryModelLists(info, cliPaths, client);
         client.start();
         if (!client.awaitRegistered(Duration.ofSeconds(30))) {
             log.warn("not registered yet with {}: still trying", o.server());
@@ -192,6 +194,33 @@ public final class WorkerMain {
 
     static Options options(String[] args) throws Exception {
         return options(args, System.getenv("SUPERAGENT_CONTROL_URL"));
+    }
+
+    /**
+     * A CLI whose model list didn't come at start (a slow sign-in, a busy machine, a virus scan) is asked again after
+     * 1, 3, 10 and 30 minutes; once it lists them they are registered again, so the model picker offers them. Runs go on.
+     */
+    @SuppressWarnings("unchecked")
+    private static void retryModelLists(java.util.Map<String, Object> info, CliPaths cliPaths, WorkerClient client) {
+        java.util.concurrent.ScheduledExecutorService retry = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "model-lists");
+            t.setDaemon(true);
+            return t;
+        });
+        for (long minutes : new long[] {1, 3, 10, 30}) {
+            retry.schedule(() -> {
+                Map<String, List<String>> have = info.get("models") instanceof Map<?, ?> m
+                        ? (Map<String, List<String>>) m : Map.of();
+                if (!MachineReport.missesModels(info.get("clis"), have)) {
+                    return;
+                }
+                MachineReport.relist(cliPaths, have).ifPresent(all -> {
+                    info.put("models", all);
+                    client.reregister("its CLIs' model lists came");
+                });
+            }, minutes, java.util.concurrent.TimeUnit.MINUTES);
+        }
+        retry.schedule(retry::shutdown, 31, java.util.concurrent.TimeUnit.MINUTES);
     }
 
     /** {@code controlUrl}: the control plane's address from the environment (v0.4 §10), unless --server says one. */

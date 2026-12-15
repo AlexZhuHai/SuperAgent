@@ -6,6 +6,8 @@ import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
+import java.util.List;
+import java.util.Map;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 
@@ -31,6 +33,20 @@ class MachineReportTest {
                 .containsAll(com.superagent.core.provider.ProviderCatalog.all().stream()
                         .map(com.superagent.core.provider.ProviderCatalog.Entry::cli).toList())
                 .doesNotHaveDuplicates();
+    }
+
+    /** A list that didn't come at start is asked for again, and only for the CLIs still without one. */
+    @Test
+    void aModelListThatFailedIsAskedForAgain() {
+        Map<String, java.nio.file.Path> qoder = Map.of("qoderclicn", java.nio.file.Path.of("qoderclicn"));
+        assertThat(MachineReport.models(qoder, (argv, limit) -> "")).as("timed out at start").isEmpty();
+        assertThat(MachineReport.missesModels(List.of("qoderclicn", "git"), Map.of())).isTrue();
+        assertThat(MachineReport.missesModels(List.of("claude", "git"), Map.of())).as("nothing to list").isFalse();
+
+        assertThat(MachineReport.relist(qoder, Map.of(), (argv, limit) -> "Error: not logged in")).isEmpty();
+        assertThat(MachineReport.relist(qoder, Map.of(), (argv, limit) -> "MODEL\nAuto\nQwen4-Max\n"))
+                .hasValueSatisfying(all -> assertThat(all).containsEntry("qoderclicn", List.of("Auto", "Qwen4-Max")));
+        assertThat(MachineReport.missesModels(List.of("qoderclicn"), Map.of("qoderclicn", List.of("Auto")))).isFalse();
     }
 
     /** What a review on an employee's own computer may switch to: the models their account lists, nothing on an error. */

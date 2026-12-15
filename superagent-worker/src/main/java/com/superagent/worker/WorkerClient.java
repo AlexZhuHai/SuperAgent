@@ -115,6 +115,19 @@ public final class WorkerClient implements AutoCloseable {
         timer.schedule(this::connect, wait, TimeUnit.SECONDS);
     }
 
+    /**
+     * Connects again so the control plane gets what it registers with afresh (the model lists that came late). Runs go
+     * on through it, as through any drop.
+     */
+    public void reregister(String why) {
+        WebSocket ws = socket;
+        if (closed || ws == null) {
+            return;
+        }
+        log.info("registering again with {}: {}", server, why);
+        ws.sendClose(WebSocket.NORMAL_CLOSURE, why); // its close answer ends this connection; the next one registers
+    }
+
     @Override
     public void close() {
         closed = true;
