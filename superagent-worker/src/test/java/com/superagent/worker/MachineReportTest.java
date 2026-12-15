@@ -55,6 +55,9 @@ class MachineReportTest {
         assertThat(MachineReport.modelsIn("MODEL\nAuto\nQwen4-Max\n  DeepSeek-V4-Pro \nQwen4-Max\n"))
                 .containsExactly("Auto", "Qwen4-Max", "DeepSeek-V4-Pro");
         assertThat(MachineReport.modelsIn("Error: not logged in\nRun qoderclicn /login")).isEmpty();
+        assertThat(MachineReport.modelsIn("(node:1234) Warning: something is deprecated\nWARN a newer version is out\n"
+                + "MODEL\nAuto\nQwen4-Max\nWarning trailing notice\n"))
+                .as("a warning before the heading, or after the list").containsExactly("Auto", "Qwen4-Max");
         assertThat(MachineReport.modelsIn("")).isEmpty();
     }
 

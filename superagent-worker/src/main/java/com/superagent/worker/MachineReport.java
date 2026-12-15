@@ -212,13 +212,24 @@ public final class MachineReport {
                 && !have.containsKey(String.valueOf(c)));
     }
 
-    /** A model list as such a CLI prints it: a "MODEL" heading, then one name a line; nothing for anything else. */
+    /**
+     * A model list as such a CLI prints it: a "MODEL" heading, then one name a line; nothing for anything else. What it
+     * prints before the heading (a warning, an update notice) is passed over, as is a warning or error line after it.
+     */
     static List<String> modelsIn(String out) {
         List<String> lines = out.lines().map(String::strip).filter(l -> !l.isEmpty()).toList();
-        if (lines.isEmpty() || !lines.get(0).equalsIgnoreCase("MODEL")) {
+        int heading = -1;
+        for (int i = 0; i < lines.size() && heading < 0; i++) {
+            if (lines.get(i).equalsIgnoreCase("MODEL")) {
+                heading = i;
+            }
+        }
+        if (heading < 0) {
             return List.of(); // not signed in, or an error: no list
         }
-        return lines.subList(1, lines.size()).stream().filter(l -> l.matches("[A-Za-z0-9][A-Za-z0-9._:/ -]{0,63}"))
+        return lines.subList(heading + 1, lines.size()).stream()
+                .filter(l -> l.matches("[A-Za-z0-9][A-Za-z0-9._:/ -]{0,63}"))
+                .filter(l -> !l.matches("(?i)(warn|warning|error|note|info)\\b.*"))
                 .distinct().toList();
     }
 
