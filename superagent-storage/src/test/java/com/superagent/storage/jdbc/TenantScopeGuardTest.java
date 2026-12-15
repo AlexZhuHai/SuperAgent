@@ -22,8 +22,11 @@ class TenantScopeGuardTest {
     /**
      * The platform's own: the companies, and the shared Workers with the token they register with (no company's).
      * {@code verification_code} is issued before a company is known (sign-in), so it is not company-scoped on purpose.
+     * {@code knowledge_ft_stopword} is InnoDB's empty stopword list for the knowledge full-text index: its one
+     * {@code value} column is fixed by MySQL, and it holds no company's data.
      */
-    private static final Set<String> GLOBAL = Set.of("company", "worker", "worker_registration_token", "verification_code");
+    private static final Set<String> GLOBAL = Set.of("company", "worker", "worker_registration_token", "verification_code",
+            "knowledge_ft_stopword");
 
     private static final Pattern DDL = Pattern.compile("CREATE TABLE IF NOT EXISTS (?:\\w+\\.)?(\\w+)\\s*\\((.*?)\\)\\s*(ENGINE|$)",
             Pattern.DOTALL);
