@@ -173,6 +173,12 @@ final class Workspace {
                 }
             }
         } else {
+            String codeDir = "code/" + taskId;
+            if (directoryIn(dir, ".git") && !dir.toString().equals(s.cloned)) {
+                // An earlier attempt's clone that didn't finish (its checkout failed halfway): switching branches
+                // there trips over the files it left, so it starts over. It is only ever this task's copy.
+                files().delete(WorkspaceRef.of(workRoot.toString()), codeDir);
+            }
             if (!directoryIn(dir, ".git")) {
                 List<String> args = new ArrayList<>(List.of("clone", "--filter=blob:none"));
                 if (s.baseBranch != null) {
@@ -181,8 +187,15 @@ final class Workspace {
                 args.addAll(List.of(s.repo, Machines.abs(dir)));
                 Git.Result clone = git.git(dir.getParent(), 1800, auth, args.toArray(String[]::new));
                 if (!clone.ok()) {
-                    throw new Git.GitException("clone", clone.output());
+                    Git.GitException failed = new Git.GitException("clone", clone.output());
+                    try {
+                        files().delete(WorkspaceRef.of(workRoot.toString()), codeDir); // no half a clone left behind
+                    } catch (IOException e) {
+                        failed.addSuppressed(e);
+                    }
+                    throw failed;
                 }
+                s.cloned = dir.toString();
             }
             s.baseBranch = s.baseBranch != null ? s.baseBranch : git.text(dir, "rev-parse", "--abbrev-ref", "HEAD");
             if (s.pushed && s.baseSha != null) {
