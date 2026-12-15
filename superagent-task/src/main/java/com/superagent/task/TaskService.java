@@ -1192,6 +1192,13 @@ public class TaskService implements TaskRecovery, com.superagent.core.process.Ru
             placed = runLocations.decideForTask(id, runOn, who, agentId, from);
         }
         boolean ownComputer = com.superagent.worker.hub.RunLocations.MY_COMPUTER.equals(placed);
+        if (ownComputer && blankToNull(request.agentType()) == null) {
+            // No CLI asked for: one that is on their computer and runs on its own sign-in, not a default it may lack.
+            AgentType there = cliOnTheirComputer(who, task.agentType());
+            if (there != task.agentType()) {
+                task = task.withModel(task.model(), there, null);
+            }
+        }
         if (selector != null && selector.taskModels() != null) {
             var offered = selector.taskModels();
             String cli = task.agentType().cliName();
@@ -1200,9 +1207,13 @@ public class TaskService implements TaskRecovery, com.superagent.core.process.Ru
                 throw new IllegalArgumentException("模型 " + requestedModel + " 未启用、不可用或未允许用于任务，请在 Supported models 中检查配置。");
             }
             if (ownComputer && task.model() == null) {
-                String chosen = offered.stream().filter(m -> cli.equalsIgnoreCase(m.cli())).map(com.superagent.core.task.TaskModelSelector.ModelOption::model)
-                        .findFirst().orElseThrow(() -> new IllegalArgumentException("没有可用于任务的 " + cli + " 模型，请在 Supported models 中启用模型并打开 For tasks。"));
-                task = task.withModel(chosen, task.agentType(), null);
+                // A model the company allows for tasks on this CLI, else (none set for it) the CLI's own default there:
+                // on the employee's own sign-in no company Key is used.
+                String chosen = offered.stream().filter(m -> cli.equalsIgnoreCase(m.cli()))
+                        .map(com.superagent.core.task.TaskModelSelector.ModelOption::model).findFirst().orElse(null);
+                if (chosen != null) {
+                    task = task.withModel(chosen, task.agentType(), null);
+                }
             }
         } else if (ownComputer && task.model() != null) {
             // Legacy selectors do not expose a task-model allowlist.
@@ -1732,6 +1743,20 @@ public class TaskService implements TaskRecovery, com.superagent.core.process.Ru
                 "评审在员工自己的电脑上跑，用 " + c.cli() + "：本机登录的账号和它自己的默认模型，"
                         + "不用公司的 Key，所以不按公司的档位挑模型。",
                 c.createdAt());
+    }
+
+    /** {@code preferred} when it's on {@code user}'s computer and runs on its own sign-in, else the first such CLI there. */
+    private AgentType cliOnTheirComputer(String user, AgentType preferred) {
+        if (placement == null) {
+            return preferred;
+        }
+        List<String> there = placement.runnersOnTheirComputer(user);
+        java.util.function.Predicate<AgentType> fits = t -> runners.containsKey(t) && runners.get(t).runsOnOwnSignIn()
+                && there.contains(t.cliName());
+        if (fits.test(preferred)) {
+            return preferred;
+        }
+        return there.stream().map(AgentType::fromString).filter(fits).findFirst().orElse(preferred);
     }
 
     private static boolean taskModelMatches(com.superagent.core.task.TaskModelSelector.ModelOption option, String model, String cli) {

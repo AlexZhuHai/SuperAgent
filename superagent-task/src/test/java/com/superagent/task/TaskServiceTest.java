@@ -2146,4 +2146,49 @@ class TaskServiceTest {
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("未允许用于任务");
     }
 
+    /**
+     * A company with no task model for the CLI (none of its own: its work runs on its employees' computers) still makes
+     * the task: on their own sign-in it runs the CLI's own default. Named no CLI, it gets one that's on their computer.
+     */
+    @Test
+    void ownComputerTasksWithNoTaskModelRunTheCliThereOnItsDefault() {
+        InMemoryTaskStore tasks = new InMemoryTaskStore();
+        AgentRunner claude = new AgentRunner() {
+            @Override public AgentType type() { return AgentType.CLAUDE; }
+            @Override public boolean runsOnOwnSignIn() { return true; }
+            @Override public void run(AgentRunRequest req, AgentEventSink sink, Cancellation c) { }
+        };
+        AgentRunner qoder = new AgentRunner() {
+            @Override public AgentType type() { return AgentType.QODER; }
+            @Override public boolean runsOnOwnSignIn() { return true; }
+            @Override public void run(AgentRunRequest req, AgentEventSink sink, Cancellation c) { }
+        };
+        TaskService service = new TaskService(tasks, new InMemoryTaskPhaseStore(), new InMemoryTaskRunStateStore(),
+                new InMemoryRunStore(), List.of(claude, qoder), IMAGES,
+                System.getProperty("java.io.tmpdir") + "/sa-test-" + UUID.randomUUID(), "", "", false, 50, "tester",
+                null, null, null, null, null);
+        service.setModelSelection(new com.superagent.core.task.TaskModelSelector() {
+            @Override public boolean enabled() { return true; }
+            @Override public List<ModelOption> taskModels() { return List.of(); }
+            @Override public Optional<com.superagent.core.task.TaskModelChoice> choose(Task t) { return Optional.empty(); }
+            @Override public Optional<com.superagent.core.task.TaskModelChoice> escalate(Task t, String failure) { return Optional.empty(); }
+        }, null);
+        var places = org.mockito.Mockito.mock(com.superagent.worker.hub.RunLocations.class);
+        org.mockito.Mockito.when(places.decideForTask(org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any()))
+                .thenReturn(com.superagent.worker.hub.RunLocations.MY_COMPUTER);
+        service.setRunLocations(places);
+        var placement = org.mockito.Mockito.mock(com.superagent.worker.hub.WorkspacePlacement.class);
+        org.mockito.Mockito.when(placement.runnersOnTheirComputer(org.mockito.ArgumentMatchers.any())).thenReturn(List.of("qoder"));
+        service.setPlacement(placement);
+        service.useScheduler(() -> { });
+
+        Task named = tasks.findTask(service.create(briefFor("named", "claude", null)).id()).orElseThrow();
+        assertThat(named.model()).as("its own default there").isNull();
+        assertThat(named.agentType()).as("the CLI asked for stays").isEqualTo(AgentType.CLAUDE);
+        Task unnamed = tasks.findTask(service.create(briefFor("unnamed", null, null)).id()).orElseThrow();
+        assertThat(unnamed.agentType()).as("the one on their computer").isEqualTo(AgentType.QODER);
+        assertThat(unnamed.model()).isNull();
+    }
+
 }
