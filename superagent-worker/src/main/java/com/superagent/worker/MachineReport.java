@@ -33,6 +33,8 @@ import java.util.regex.Pattern;
  */
 public final class MachineReport {
 
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(MachineReport.class);
+
     /** Every CLI a provider runs with (as the catalog names its program: Qoder CN's is qoderclicn), and git. */
     static final List<String> CLIS = java.util.stream.Stream.concat(
             com.superagent.core.provider.ProviderCatalog.all().stream().map(com.superagent.core.provider.ProviderCatalog.Entry::cli),
@@ -148,28 +150,86 @@ public final class MachineReport {
 
     /** Each listing CLI's models, as it lists them for the account it's signed in to here; none when it can't say. */
     private static Map<String, List<String>> models(Map<String, Path> clis) {
+        return models(clis, MachineReport::output);
+    }
+
+    /** {@link #models(Map)} with how a command is run ({@code run}: what it printed, "" when it failed or timed out). */
+    static Map<String, List<String>> models(Map<String, Path> clis,
+                                            java.util.function.BiFunction<List<String>, java.time.Duration, String> run) {
         Map<String, List<String>> models = new LinkedHashMap<>();
         clis.forEach((name, path) -> {
             List<String> ask = LIST_MODELS.get(name);
             if (ask != null) {
                 List<String> argv = new java.util.ArrayList<>(List.of(path.toString()));
                 argv.addAll(ask);
-                List<String> listed = modelsIn(output(argv, LIST_TIMEOUT)); // signs in and asks a server: slower
+                long started = System.nanoTime();
+                String out = run.apply(argv, LIST_TIMEOUT); // signs in and asks a server: slower
+                List<String> listed = modelsIn(out);
                 if (!listed.isEmpty()) {
                     models.put(name, listed);
+                } else {
+                    // Said here, or a missing list (only the CLI's default offered) has no trace on the machine.
+                    long ms = (System.nanoTime() - started) / 1_000_000;
+                    String first = out.lines().map(String::strip).filter(l -> !l.isEmpty()).findFirst().orElse("");
+                    log.warn("{} listed no models ({} ms): {}", name, ms, first.isEmpty()
+                            ? "no output (failed, or took longer than " + LIST_TIMEOUT.toSeconds() + " s)"
+                            : "it said \"" + (first.length() > 200 ? first.substring(0, 200) + "…" : first) + "\"");
                 }
             }
         });
         return models;
     }
 
-    /** A model list as such a CLI prints it: a "MODEL" heading, then one name a line; nothing for anything else. */
+    /**
+     * The model lists again for the CLIs here that can list theirs but have none in {@code have} (listing failed when
+     * it started: a slow sign-in, a busy machine); {@code have} with the ones listed now added, or empty when no new one.
+     */
+    static Optional<Map<String, List<String>>> relist(CliPaths cliPaths, Map<String, List<String>> have) {
+        Map<String, Path> missing = new LinkedHashMap<>(probeableClis(found(CLIS, cliPaths),
+                System.getenv("SUPERAGENT_WORKER_PROBE_QODER")));
+        missing.keySet().removeIf(name -> !LIST_MODELS.containsKey(name) || have.containsKey(name));
+        return relist(missing, have, MachineReport::output);
+    }
+
+    static Optional<Map<String, List<String>>> relist(Map<String, Path> missing, Map<String, List<String>> have,
+                                                      java.util.function.BiFunction<List<String>, java.time.Duration, String> run) {
+        if (missing.isEmpty()) {
+            return Optional.empty();
+        }
+        Map<String, List<String>> listed = models(missing, run);
+        if (listed.isEmpty()) {
+            return Optional.empty();
+        }
+        Map<String, List<String>> all = new LinkedHashMap<>(have);
+        all.putAll(listed);
+        log.info("listed the models of {} now: {}", listed.keySet(), listed);
+        return Optional.of(all);
+    }
+
+    /** Whether a CLI that can list its models is here but has none in {@code have}: worth asking again later. */
+    static boolean missesModels(Object clis, Map<String, List<String>> have) {
+        return clis instanceof List<?> l && l.stream().anyMatch(c -> LIST_MODELS.containsKey(String.valueOf(c))
+                && !have.containsKey(String.valueOf(c)));
+    }
+
+    /**
+     * A model list as such a CLI prints it: a "MODEL" heading, then one name a line; nothing for anything else. What it
+     * prints before the heading (a warning, an update notice) is passed over, as is a warning or error line after it.
+     */
     static List<String> modelsIn(String out) {
         List<String> lines = out.lines().map(String::strip).filter(l -> !l.isEmpty()).toList();
-        if (lines.isEmpty() || !lines.get(0).equalsIgnoreCase("MODEL")) {
+        int heading = -1;
+        for (int i = 0; i < lines.size() && heading < 0; i++) {
+            if (lines.get(i).equalsIgnoreCase("MODEL")) {
+                heading = i;
+            }
+        }
+        if (heading < 0) {
             return List.of(); // not signed in, or an error: no list
         }
-        return lines.subList(1, lines.size()).stream().filter(l -> l.matches("[A-Za-z0-9][A-Za-z0-9._:/ -]{0,63}"))
+        return lines.subList(heading + 1, lines.size()).stream()
+                .filter(l -> l.matches("[A-Za-z0-9][A-Za-z0-9._:/ -]{0,63}"))
+                .filter(l -> !l.matches("(?i)(warn|warning|error|note|info)\\b.*"))
                 .distinct().toList();
     }
 
