@@ -8,31 +8,150 @@ Object.assign(api, {
   updateSettings: body => fetch("/api/v1/settings", {
     method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   }).then(r => r.json()),
+  getInboxSettings: () => fetch("/api/v1/settings/inbox").then(r => r.json()),
+  getPersonalWorkers: () => fetch("/api/v1/settings/personal-workers").then(r => r.json()),
+  putPersonalWorkers: body => fetch("/api/v1/settings/personal-workers", {
+    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  }).then(r => r.json()),
+  updateInboxSettings: body => fetch("/api/v1/settings/inbox", {
+    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  }).then(r => r.json()),
+});
+
+const listOf = value => (value || "").split(",").map(s => s.trim()).filter(Boolean);
+
+// Default model: a single-choice dropdown in the same style as the ones below, grouped by tier. Keeps the value
+// itself ("" = no model picked), because it is no longer a native select.
+const agentModelPick = {
+  root: document.getElementById("sfAgentModel"),
+  trigger: document.getElementById("sfAgentModelTrigger"),
+  menu: document.getElementById("sfAgentModelMenu"),
+  rows: [], // {group} headings and {value,label} choices, in the order shown
+  value: "",
+  placeholder: "",
+  disabled: false,
+  render() {
+    const nodes = [];
+    let last = null;
+    this.rows.forEach(r => {
+      if (r.group !== undefined) {
+        if (r.group && r.group !== last) {
+          const h = document.createElement("p");
+          h.className = "multi-select__group";
+          h.textContent = r.group;
+          nodes.push(h);
+        }
+        last = r.group;
+        return;
+      }
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "multi-select__option multi-select__option--single" + (r.value === this.value ? " is-current" : "");
+      b.setAttribute("role", "option");
+      b.setAttribute("aria-selected", String(r.value === this.value));
+      const name = document.createElement("span");
+      name.className = "multi-select__name";
+      name.textContent = r.label;
+      const check = document.createElement("span");
+      check.className = "multi-select__check";
+      check.textContent = r.value === this.value ? "✓" : "";
+      b.append(name, check);
+      b.addEventListener("click", () => {
+        this.value = r.value;
+        this.render();
+        this.paint();
+        closeAgentModelMenu();
+      });
+      nodes.push(b);
+    });
+    this.menu.replaceChildren(...nodes);
+  },
+  paint() {
+    this.trigger.replaceChildren();
+    const picked = this.rows.find(r => r.value !== undefined && r.value === this.value);
+    const span = document.createElement("span");
+    if (this.value) {
+      span.className = "multi-select__name";
+      span.textContent = picked ? picked.label : this.value;
+    } else {
+      span.className = "multi-select__placeholder";
+      span.textContent = this.placeholder;
+    }
+    this.trigger.appendChild(span);
+    this.trigger.disabled = this.disabled;
+    this.root.classList.toggle("is-unavailable", this.disabled);
+  },
+};
+
+function closeAgentModelMenu() {
+  agentModelPick.menu.hidden = true;
+  agentModelPick.trigger.setAttribute("aria-expanded", "false");
+}
+
+agentModelPick.trigger.addEventListener("click", () => {
+  if (agentModelPick.disabled) return;
+  const open = agentModelPick.menu.hidden;
+  agentModelPick.menu.hidden = !open;
+  agentModelPick.trigger.setAttribute("aria-expanded", String(open));
+});
+document.addEventListener("click", e => { if (!agentModelPick.root.contains(e.target)) closeAgentModelMenu(); });
+agentModelPick.root.addEventListener("keydown", e => {
+  if (e.key === "Escape" && !agentModelPick.menu.hidden) {
+    e.stopPropagation();
+    closeAgentModelMenu();
+    agentModelPick.trigger.focus();
+  }
 });
 
 const sel = {
   form: document.getElementById("settingsForm"),
-  agentModel: document.getElementById("sfAgentModel"),
   companyName: document.getElementById("sfCompanyName"),
   logoPreview: document.getElementById("sfLogoPreview"),
   logoInput: document.getElementById("sfLogoInput"),
   logoReset: document.getElementById("sfLogoReset"),
   companyShortName: document.getElementById("sfCompanyShortName"),
+  userQuota: document.getElementById("sfUserQuota"),
+  displayCurrency: document.getElementById("sfDisplayCurrency"),
+  cnyRate: document.getElementById("sfCnyRate"),
+  cnyRateField: document.getElementById("sfCnyRateField"),
+  qoderCredit: document.getElementById("sfQoderCredit"),
   publicUrl: document.getElementById("sfPublicUrl"),
-  complexMaxSubtasks: document.getElementById("sfComplexMaxSubtasks"),
-  complexMaxParallel: document.getElementById("sfComplexMaxParallel"),
-  codeRoots: document.getElementById("sfCodeRoots"),
-  reviewMaxRounds: document.getElementById("sfReviewMaxRounds"),
-  reviewMaxSpend: document.getElementById("sfReviewMaxSpend"),
-  subtitleMaxCalibrators: document.getElementById("sfSubtitleMaxCalibrators"),
-  chatMaxTokens: document.getElementById("sfChatMaxTokens"),
-  chatMaxTurns: document.getElementById("sfChatMaxTurns"),
+  chatMaxToolCalls: document.getElementById("sfChatMaxToolCalls"),
+  inboxQuiet: document.getElementById("sfInboxQuiet"),
+  inboxDigest: document.getElementById("sfInboxDigest"),
+  inboxUpgradeNotify: document.getElementById("sfInboxUpgradeNotify"),
+  inboxUpgradeTodo: document.getElementById("sfInboxUpgradeTodo"),
+  inboxBlockedKeywords: document.getElementById("sfInboxBlockedKeywords"),
+  inboxBlockedSources: document.getElementById("sfInboxBlockedSources"),
+  inboxAutoTask: document.getElementById("sfInboxAutoTask"),
+  inboxAutoTaskKeywords: document.getElementById("sfInboxAutoTaskKeywords"),
+  inboxAutoTaskMax: document.getElementById("sfInboxAutoTaskMax"),
   docStyleOn: document.getElementById("sfDocStyleOn"),
   docStyleSkill: document.getElementById("sfDocStyleSkill"),
   missing: document.getElementById("sfAgentModelMissing"),
   filtered: document.getElementById("sfAgentModelFiltered"),
   status: document.getElementById("sfStatus"),
 };
+
+// ---------- tabs: one form split by kind; the requirement source tab loads when opened ----------
+const settingsTabs = document.getElementById("settingsTabs");
+let settingsTab = "company";
+
+function showSettingsTab(tab) {
+  if (currentView === "settings") setDetailHash("settings", tab); // a refresh comes back to this tab
+  settingsTab = tab;
+  settingsTabs.querySelectorAll("[data-settings-tab]").forEach(b => {
+    const on = b.dataset.settingsTab === tab;
+    b.classList.toggle("is-active", on);
+    b.setAttribute("aria-selected", String(on));
+  });
+  document.querySelectorAll("[data-settings-panel]").forEach(p => { p.hidden = p.dataset.settingsPanel !== tab; });
+  document.getElementById("settingsActions").hidden = false;
+}
+settingsTabs.addEventListener("click", e => {
+  const b = e.target.closest("[data-settings-tab]");
+  if (b) showSettingsTab(b.dataset.settingsTab);
+});
 
 async function loadSystemSettings() {
   try { const res = await api.getSettings(); systemSettings = (res && res.data) || {}; } catch (e) { systemSettings = {}; }
@@ -44,19 +163,31 @@ async function loadSettingsForm() {
   const ok = groups.reduce((n, g) => n + g.models.length, 0);
   const current = systemSettings.agentDefaultModel || "";
   sel.companyName.value = systemSettings.companyName || "";
+  loadOrgSuite();
+  loadOwnerCard();
+  loadCompanyStatus();
   refreshLogo();
   sel.companyShortName.value = systemSettings.companyShortName || "";
+  sel.userQuota.value = systemSettings.userMonthlyQuotaUsd ?? 500;
+  fillDisplayCurrency();
   sel.publicUrl.value = systemSettings.publicUrl || "";
-  sel.complexMaxSubtasks.value = systemSettings.complexMaxSubtasks || 10;
-  sel.complexMaxParallel.value = systemSettings.complexMaxParallel || 5;
-  sel.codeRoots.value = (systemSettings.codeRoots || []).join("\n");
-  sel.reviewMaxRounds.value = systemSettings.codingReviewMaxRounds || 8;
-  sel.reviewMaxSpend.value = systemSettings.codingReviewMaxSpend || 30;
-  sel.subtitleMaxCalibrators.value = systemSettings.subtitleMaxCalibrators || 3;
-  sel.chatMaxTokens.value = systemSettings.chatSessionMaxTokens || 300000;
-  sel.chatMaxTurns.value = systemSettings.chatSessionMaxTurns || 40;
+  loadPluginSettings();
+  sel.chatMaxToolCalls.value = systemSettings.chatTurnMaxToolCalls ?? 0;
   sel.docStyleOn.checked = systemSettings.docStyleOn !== false;
   fillDocStyleSkills(systemSettings.docStyleSkill || "");
+  try {
+    const inbox = await api.getInboxSettings();
+    const s = (inbox && inbox.data) || {};
+    sel.inboxQuiet.value = s.quietMinutes ?? 30;
+    sel.inboxDigest.value = s.digestTime || "09:00";
+    sel.inboxUpgradeNotify.checked = s.upgradeNotify !== false;
+    sel.inboxUpgradeTodo.checked = s.upgradeTodo !== false;
+    sel.inboxBlockedKeywords.value = (s.blockedKeywords || []).join(", ");
+    sel.inboxBlockedSources.value = (s.blockedSources || []).join(", ");
+    sel.inboxAutoTask.checked = s.autoTask === true;
+    sel.inboxAutoTaskKeywords.value = (s.autoTaskKeywords || []).join(", ");
+    sel.inboxAutoTaskMax.value = s.autoTaskMax || 5;
+  } catch (e) { /* keep the defaults */ }
 
   renderModelChoices(groups, listed, failed, current);
   backupModels = (systemSettings.backupModels || []).slice();
@@ -69,22 +200,25 @@ async function loadSettingsForm() {
 /** The default-model dropdown, from the models that pass the check; {@code current} stays selected. */
 function renderModelChoices(groups, listed, failed, current) {
   const ok = groups.reduce((n, g) => n + g.models.length, 0);
-  sel.agentModel.innerHTML = "";
-  const def = document.createElement("option");
-  def.value = "";
+  const label = m => m.displayName && m.displayName !== m.id ? m.displayName + " (" + m.id + ")" : m.id;
   // Nothing picked = the most expensive model that can run; say so, or that nothing can.
-  def.textContent = L(failed || ok ? "settings.modelAuto" : "chat.noModel");
-  sel.agentModel.appendChild(def);
-  fillModelGroups(sel.agentModel, groups,
-    m => m.displayName && m.displayName !== m.id ? m.displayName + " (" + m.id + ")" : m.id);
-  // Keep a saved value selectable even if it no longer passes the check.
+  const auto = L(failed || ok ? "settings.modelAuto" : "chat.noModel");
+  const rows = [{ group: null }, { value: "", label: auto }];
+  tierGroups(groups).forEach(gr => {
+    rows.push({ group: gr.label });
+    gr.models.forEach(m => rows.push({ value: m.id, label: label(m) }));
+  });
+  // Keep a saved value pickable even if it no longer passes the check.
   if (current && !groups.some(g => g.models.some(m => m.id === current))) {
-    fillModelGroups(sel.agentModel, [{ label: L("settings.modelCurrent"), models: [{ id: current }] }], m => m.id);
+    rows.push({ group: L("settings.modelCurrent") }, { value: current, label: current });
   }
-  sel.agentModel.value = current;
+  agentModelPick.rows = rows;
+  agentModelPick.value = current || "";
+  agentModelPick.placeholder = auto;
   const none = !failed && !ok;
-  sel.agentModel.disabled = none && !current;
-  sel.agentModel.classList.toggle("is-unavailable", none && !current);
+  agentModelPick.disabled = none && !current;
+  agentModelPick.render();
+  agentModelPick.paint();
   sel.missing.hidden = !none;
   sel.filtered.hidden = !ok || ok === listed;
   sel.filtered.textContent = L("settings.modelsFiltered", { ok, total: listed });
@@ -103,7 +237,7 @@ function waitForModels(tries = MODEL_WAIT_TRIES) {
       if (tries > 1) waitForModels(tries - 1);
       return;
     }
-    renderModelChoices(groups, listed, failed, sel.agentModel.value);
+    renderModelChoices(groups, listed, failed, agentModelPick.value);
     backupGroups = groups;
     renderBackupModels();
     refreshFixedOffered();
@@ -121,7 +255,7 @@ const backupSelect = {
 };
 function renderBackupModels() {
   backupSelect.menu.replaceChildren();
-  const offered = backupGroups.flatMap(g => g.models.map(m => ({ group: g.label, model: m })));
+  const offered = tierGroups(backupGroups).flatMap(g => g.models.map(m => ({ group: g.label, model: m })));
   // A saved backup that no longer passes the check stays listed, so it can be unticked.
   backupModels.filter(id => !offered.some(o => o.model.id === id))
     .forEach(id => offered.push({ group: L("settings.modelCurrent"), model: { id } }));
@@ -209,7 +343,7 @@ async function loadFixedModels() {
 /** The models tasks may be held to; the ticks made so far stay. */
 async function refreshFixedOffered() {
   try { fixedOffered = ((await api.mpOverview()) || {}).models || []; } catch (e) { fixedOffered = []; }
-  fixedOffered = fixedOffered.filter(m => m.forTasks);
+  fixedOffered = fixedOffered.filter(m => m.forTasks && m.enabled && m.available);
   renderFixedModels();
 }
 const fixedOrder = () => fixedOffered.map(m => m.id).filter(id => fixedModels.includes(id))
@@ -244,7 +378,20 @@ function renderFixedModels() {
     label.append(cb, name);
     fixedSelect.menu.appendChild(label);
   };
-  fixedOffered.forEach(m => option(m.id, [m.cli, m.input == null ? null : "$" + m.input + " / $" + m.output].filter(Boolean).join(" · ")));
+  // By the same tiers the chat and the default-model picker use; inside a tier, cheapest first (the order offered).
+  const byCli = new Map();
+  fixedOffered.forEach(m => {
+    const key = m.cli || "other";
+    if (!byCli.has(key)) byCli.set(key, []);
+    byCli.get(key).push(m);
+  });
+  tierGroups([...byCli.entries()].map(([key, models]) => ({ label: key, models }))).forEach(gr => {
+    const h = document.createElement("p");
+    h.className = "multi-select__group";
+    h.textContent = gr.label;
+    fixedSelect.menu.appendChild(h);
+    gr.models.forEach(m => option(m.id, [m.cli, m.input == null ? null : "$" + m.input + " / $" + m.output].filter(Boolean).join(" · ")));
+  });
   if (stale.length) {
     const h = document.createElement("p");
     h.className = "multi-select__group";
@@ -284,38 +431,69 @@ fixedSelect.trigger.addEventListener("click", () => {
 document.addEventListener("click", e => { if (!fixedSelect.root.contains(e.target)) closeFixedMenu(); });
 fixedSelect.root.addEventListener("keydown", e => { if (e.key === "Escape" && !fixedSelect.menu.hidden) { e.stopPropagation(); closeFixedMenu(); fixedSelect.trigger.focus(); } });
 
+function fillDisplayCurrency() {
+  sel.displayCurrency.value = systemSettings.displayCurrency === "CNY" ? "CNY" : "USD";
+  sel.cnyRate.value = systemSettings.cnyExchangeRate ?? 7.2;
+  sel.qoderCredit.value = systemSettings.qoderCreditPriceCny ?? "";
+  showCnyRate();
+}
+// The rate also turns the Qoder credit price (CNY) into USD.
+function showCnyRate() {
+  sel.cnyRateField.hidden = sel.displayCurrency.value !== "CNY" && !(Number(sel.qoderCredit.value) > 0);
+}
+sel.displayCurrency.addEventListener("change", showCnyRate);
+sel.qoderCredit.addEventListener("input", showCnyRate);
+
 sel.form.addEventListener("submit", async e => {
   e.preventDefault();
   sel.status.textContent = "";
+  const cny = sel.displayCurrency.value === "CNY" || Number(sel.qoderCredit.value) > 0;
+  const rate = Number(sel.cnyRate.value);
+  if (cny && (sel.cnyRate.value.trim() === "" || !(rate > 0))) {
+    sel.status.textContent = L("settings.saveFailed") + " " + L("settings.cnyRateInvalid");
+    sel.cnyRate.focus();
+    return;
+  }
   try {
     const res = await api.updateSettings({
       // "" clears; null would keep the saved value
-      agentDefaultModel: sel.agentModel.value,
+      agentDefaultModel: agentModelPick.value,
       companyName: sel.companyName.value.trim(),
       companyShortName: sel.companyShortName.value.trim(),
+      userMonthlyQuotaUsd: sel.userQuota.value === "" ? null : Number(sel.userQuota.value),
+      displayCurrency: sel.displayCurrency.value,
+      cnyExchangeRate: cny ? sel.cnyRate.value.trim() : null, // not in use: the saved rate is kept
+      qoderCreditPriceCny: sel.qoderCredit.value.trim() === "" ? 0 : Number(sel.qoderCredit.value), // 0 clears it
       publicUrl: sel.publicUrl.value.trim(), // "" clears it
       backupModels,
-      complexMaxSubtasks: Number(sel.complexMaxSubtasks.value) || null,
-      complexMaxParallel: Number(sel.complexMaxParallel.value) || null,
       taskFixedModelsOn: fixedSelect.on.checked,
       taskFixedModels: fixedOrder(),
-      codeRoots: sel.codeRoots.value.split("\n").map(s => s.trim()).filter(Boolean),
-      codingReviewMaxRounds: Number(sel.reviewMaxRounds.value) || null,
-      codingReviewMaxSpend: Number(sel.reviewMaxSpend.value) || null,
-      subtitleMaxCalibrators: Number(sel.subtitleMaxCalibrators.value) || null,
-      chatSessionMaxTokens: Number(sel.chatMaxTokens.value) || null,
-      chatSessionMaxTurns: Number(sel.chatMaxTurns.value) || null,
+      chatTurnMaxToolCalls: sel.chatMaxToolCalls.value === "" ? null : Number(sel.chatMaxToolCalls.value),
       docStyleOn: sel.docStyleOn.checked,
       docStyleSkill: sel.docStyleSkill.value,
     });
     if (!res || !res.data) throw new Error((res && res.message) || "no data");
+    await savePluginSettings();
+    // The inbox rules live on their own endpoint; blank digest time restores the default.
+    const inbox = await api.updateInboxSettings({
+      quietMinutes: sel.inboxQuiet.value === "" ? null : Number(sel.inboxQuiet.value),
+      digestTime: sel.inboxDigest.value || "",
+      upgradeNotify: sel.inboxUpgradeNotify.checked,
+      upgradeTodo: sel.inboxUpgradeTodo.checked,
+      blockedKeywords: listOf(sel.inboxBlockedKeywords.value),
+      blockedSources: listOf(sel.inboxBlockedSources.value),
+      autoTask: sel.inboxAutoTask.checked,
+      autoTaskKeywords: listOf(sel.inboxAutoTaskKeywords.value),
+      autoTaskMax: Number(sel.inboxAutoTaskMax.value) || 5,
+    });
+    if (inbox && inbox.data) {
+      sel.inboxQuiet.value = inbox.data.quietMinutes;
+      sel.inboxDigest.value = inbox.data.digestTime;
+      sel.inboxUpgradeNotify.checked = inbox.data.upgradeNotify !== false;
+      sel.inboxUpgradeTodo.checked = inbox.data.upgradeTodo !== false;
+    }
     systemSettings = res.data;
-    sel.codeRoots.value = (systemSettings.codeRoots || []).join("\n");
-    sel.reviewMaxRounds.value = systemSettings.codingReviewMaxRounds || 8;
-    sel.reviewMaxSpend.value = systemSettings.codingReviewMaxSpend || 30;
-    sel.subtitleMaxCalibrators.value = systemSettings.subtitleMaxCalibrators || 3;
-  sel.chatMaxTokens.value = systemSettings.chatSessionMaxTokens || 300000;
-  sel.chatMaxTurns.value = systemSettings.chatSessionMaxTurns || 40;
+  sel.chatMaxToolCalls.value = systemSettings.chatTurnMaxToolCalls ?? 0;
     sel.docStyleOn.checked = systemSettings.docStyleOn !== false;
     fillDocStyleSkills(systemSettings.docStyleSkill || "");
     backupModels = (systemSettings.backupModels || []).slice();
@@ -323,6 +501,7 @@ sel.form.addEventListener("submit", async e => {
     fixedModels = (systemSettings.taskFixedModels || []).slice();
     fixedSelect.on.checked = !!systemSettings.taskFixedModelsOn;
     renderFixedModels();
+    fillDisplayCurrency();
     sel.status.textContent = L("settings.saved");
       if (currentMe) {
       currentMe.companyName = systemSettings.companyName;
@@ -386,3 +565,195 @@ function fillDocStyleSkills(current) {
     select.value = current;
   }).catch(() => { select.value = ""; });
 }
+
+// A "?" inside a label must only explain, not tick the checkbox or focus the field it labels.
+document.querySelectorAll('[data-pane="settings"] .tip').forEach(t => t.addEventListener("click", e => e.preventDefault()));
+
+
+// ---------- each plugin's settings (System settings → Tasks) ----------
+// Drawn from what the plugins declare: one card per plugin, a field per setting, saved with the rest of the form.
+Object.assign(api, {
+  pluginSettings: () => fetch("/api/v1/admin/plugins/settings").then(kbJson),
+  savePluginSettings: (kind, values) => fetch("/api/v1/admin/plugins/" + encodeURIComponent(kind) + "/settings", {
+    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(values),
+  }).then(kbJson),
+});
+
+/** A plugin writes its settings in one language; the page's dictionary overrides it where it has an entry. */
+function pluginText(key, fallback) {
+  const t = L(key);
+  return t === key ? fallback : t;
+}
+
+async function loadPluginSettings() {
+  const box = document.getElementById("sfPlugins");
+  let list = [];
+  try { list = (await api.pluginSettings()) || []; } catch (e) { list = []; }
+  box.replaceChildren(...list.map(p => {
+    const card = document.createElement("section");
+    card.className = "settings-card";
+    const title = document.createElement("h3");
+    title.className = "settings-card__title";
+    title.textContent = pluginText("plugin.label." + p.kind, p.label);
+    const row = document.createElement("div");
+    row.className = "field-row";
+    p.settings.forEach(s => row.appendChild(pluginSettingField(p.kind, s)));
+    card.append(title, row);
+    return card;
+  }));
+}
+
+function pluginSettingField(kind, s) {
+  const label = document.createElement("label");
+  label.className = "field";
+  const name = document.createElement("span");
+  name.className = "field__label";
+  const text = document.createElement("span");
+  text.textContent = pluginText("plugin." + kind + "." + s.key, s.label);
+  name.appendChild(text);
+  if (s.help) {
+    const tip = document.createElement("span");
+    tip.className = "tip";
+    tip.tabIndex = 0;
+    tip.setAttribute("role", "button");
+    tip.setAttribute("aria-label", "?");
+    tip.textContent = "?";
+    const bubble = document.createElement("span");
+    bubble.className = "tip__bubble";
+    bubble.setAttribute("role", "tooltip");
+    bubble.textContent = pluginText("plugin." + kind + "." + s.key + ".help", s.help);
+    tip.appendChild(bubble);
+    name.appendChild(tip);
+  }
+  let input;
+  if (s.type === "paths" || s.type === "text") {
+    input = document.createElement("textarea");
+    input.rows = 3;
+    input.spellcheck = false;
+  } else if (s.type === "boolean") {
+    input = document.createElement("input");
+    input.type = "checkbox";
+    input.checked = s.value === "true";
+  } else {
+    input = document.createElement("input");
+    input.type = "number";
+    if (s.min != null) input.min = s.min;
+    if (s.max != null) input.max = s.max;
+    input.step = s.type === "integer" ? "1" : "any";
+  }
+  if (s.type !== "boolean") input.value = s.value ?? "";
+  input.id = "sfPlugin-" + kind + "-" + s.key;
+  input.dataset.plugin = kind;
+  input.dataset.key = s.key;
+  label.append(name, input);
+  return label;
+}
+
+async function savePluginSettings() {
+  const byKind = {};
+  document.querySelectorAll("#sfPlugins [data-plugin]").forEach(i => {
+    (byKind[i.dataset.plugin] = byKind[i.dataset.plugin] || {})[i.dataset.key] = i.type === "checkbox" ? String(i.checked) : i.value;
+  });
+  for (const [kind, values] of Object.entries(byKind)) {
+    await api.savePluginSettings(kind, values);
+  }
+}
+
+// Office suite card: saved on change (it is the Connections integration plus the organisation's sync mode).
+async function suiteCall(path, options) {
+  const res = await fetch("/api/v1/org" + path, options).then(r => r.json().catch(() => null));
+  if (!res || res.code !== "ok") throw new Error((res && res.message) || L("org.failed"));
+  return res.data;
+}
+
+async function loadOrgSuite() {
+  try {
+    const [suite, org] = await Promise.all([suiteCall("/suite"), suiteCall("")]);
+    renderOrgSuite(suite, org);
+  } catch (e) { /* not an administrator: the card stays as it is */ }
+}
+
+// Company owner card: who it is, and — for the owner — transferring it (only they see the controls).
+async function loadOwnerCard() {
+  const name = document.getElementById("sfOwnerName");
+  const box = document.getElementById("sfOwnerTransfer");
+  const select = document.getElementById("sfOwnerSelect");
+  try {
+    const [owner, members] = await Promise.all([suiteCall("/owner"), suiteCall("/members")]);
+    const o = owner || {};
+    name.textContent = o.userId ? L("settings.ownerIs", { name: o.name || "—" }) : L("settings.ownerNone");
+    box.hidden = !o.mine;
+    const list = (members || []).filter(m => m.userId !== o.userId && m.enabled && !m.leftAt);
+    select.replaceChildren(...list.map(m => new Option(m.displayName || m.username, m.userId)));
+  } catch (e) {
+    name.textContent = L("settings.ownerNone");
+    box.hidden = true;
+  }
+}
+
+async function transferOwner() {
+  const select = document.getElementById("sfOwnerSelect");
+  const id = select.value;
+  if (!id) return;
+  const name = select.options[select.selectedIndex].textContent;
+  if (!window.confirm(L("settings.ownerConfirm1", { name }))) return;
+  if (!window.confirm(L("settings.ownerConfirm2", { name }))) return;
+  try {
+    await suiteCall("/owner", {
+      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ userId: id }),
+    });
+    showToast(L("settings.ownerDone"), false);
+    await loadOwnerCard();
+  } catch (e) {
+    showToast(e.message, true);
+  }
+}
+document.getElementById("sfOwnerTransferBtn").addEventListener("click", transferOwner);
+
+// Company status card: state and limits, read-only (the platform system owns them).
+async function loadCompanyStatus() {
+  const list = document.getElementById("sfStatusList");
+  try {
+    const res = await fetch("/api/v1/settings/company-status").then(r => r.json());
+    const s = res && res.data;
+    if (!s) return;
+    const pair = (used, max) => used + " / " + (max > 0 ? max : L("settings.statusUnlimited"));
+    const rows = [
+      [L("settings.statusState"), s.enabled ? L("settings.statusActive") : L("settings.statusDisabled")],
+      [L("settings.statusUsers"), pair(s.users, s.maxUsers)],
+      [L("settings.statusTasks"), pair(s.runningTasks, s.maxRunningTasks)],
+      [L("settings.statusTokens"), pair(s.tokensThisMonth, s.monthlyTokens)],
+    ];
+    list.replaceChildren(...rows.flatMap(([k, v]) => {
+      const dt = document.createElement("dt");
+      dt.textContent = k;
+      const dd = document.createElement("dd");
+      dd.textContent = v;
+      return [dt, dd];
+    }));
+  } catch (e) { /* not an administrator: the card stays empty */ }
+}
+
+function renderOrgSuite(suite, org) {
+  document.getElementById("sfSuite").value = suite.provider || "";
+  document.getElementById("sfSuiteAutoField").hidden = !suite.provider;
+  document.getElementById("sfSuiteAuto").checked = !!suite.autoSync;
+  const status = document.getElementById("sfSuiteStatus");
+  status.textContent = !suite.provider ? "" : !org || !org.lastSyncAt ? L("org.neverSynced")
+    : org.lastSyncStatus === "failed" ? L("suite.failed", { time: new Date(org.lastSyncAt).toLocaleString(), error: org.lastSyncError || "" })
+    : L("org.lastSync", { time: new Date(org.lastSyncAt).toLocaleString(), added: org.lastSyncAdded || 0, updated: org.lastSyncUpdated || 0 });
+}
+
+async function saveOrgSuite() {
+  const body = { provider: document.getElementById("sfSuite").value, autoSync: document.getElementById("sfSuiteAuto").checked };
+  try {
+    const suite = await suiteCall("/suite", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    renderOrgSuite(suite, await suiteCall(""));
+    showToast(L("org.saved"), false);
+  } catch (e) {
+    showToast(e.message, true);
+    loadOrgSuite();
+  }
+}
+document.getElementById("sfSuite").addEventListener("change", saveOrgSuite);
+document.getElementById("sfSuiteAuto").addEventListener("change", saveOrgSuite);

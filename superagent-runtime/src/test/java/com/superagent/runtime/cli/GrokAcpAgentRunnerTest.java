@@ -54,25 +54,59 @@ class GrokAcpAgentRunnerTest {
     }
 
     @Test
-    void grokHomeLivesUnderTheWorkspaceSoSessionLoadCanFindIt(@TempDir Path dir) {
+    void grokHomeIsTheConversationsOwnSoSessionLoadCanFindIt(@TempDir Path dir) {
         AgentRunRequest req = new AgentRunRequest("chat-9", null, dir.toString(), "hi", null, List.of(), false, null, null);
         assertThat(GrokAcpAgentRunner.grokHome(req))
-                .isEqualTo(dir.resolve(".superagent/grok-home/chat-9"));
+                .isEqualTo(com.superagent.core.process.Placeholders.cliSession("grok-home", "chat-9"));
+    }
+
+    /** The Worker's file MCP goes to Grok over ACP as its placeholder, which the Worker fills in on its stdin. */
+    @Test
+    void theFileMcpGoesOverAcpForTheWorkerToFillIn() {
+        String mcp = "{\"mcpServers\":{\"superagent_files\":{\"type\":\"http\",\"url\":\"${files-mcp}\"}}}";
+        AgentRunRequest req = new AgentRunRequest("s1", null, "/w", "hi", null, List.of(), false, mcp, null);
+
+        assertThat(GrokAcpAgentRunner.mcpServers(req)).singleElement()
+                .satisfies(s -> assertThat(s.url()).isEqualTo(com.superagent.core.process.Placeholders.FILES_MCP));
     }
 
     @Test
-    void fsPathsMustStayInsideTheWorkspace(@TempDir Path dir) throws Exception {
-        Path file = dir.resolve("a.txt");
-        Files.writeString(file, "ok");
-        AgentRunRequest req = new AgentRunRequest("s1", null, dir.toString(), "hi", null, List.of(), false, null, null);
-        assertThat(GrokAcpAgentRunner.resolveInWorkspace(req, file.toString(), true))
-                .isEqualTo(file.toRealPath());
-        assertThat(GrokAcpAgentRunner.resolveInWorkspace(req, dir.resolve("../outside.txt").toString(), false)).isNull();
-        assertThat(GrokAcpAgentRunner.resolveInWorkspace(req, "/etc/passwd", false)).isNull();
-        Path secret = dir.resolve(".superagent/grok-home/s1/.grok/auth.json");
-        Files.createDirectories(secret.getParent());
-        Files.writeString(secret, "secret");
-        assertThat(GrokAcpAgentRunner.resolveInWorkspace(req, secret.toString(), true)).isNull();
+    void theSecondTurnIsAnsweredOnTheSameKeptProcess(@TempDir Path dir) throws Exception {
+        Path log = dir.resolve("stdin.log");
+        Path fake = dir.resolve("grok");
+        Files.writeString(fake, fakeAgentScript(log, "happy"));
+        fake.toFile().setExecutable(true);
+        GrokAcpAgentRunner runner = new GrokAcpAgentRunner(fake.toString(), 20);
+        AcpKeptSessions pool = new AcpKeptSessions(new GrokAcpAgentRunner.GrokProfile(runner), null,
+                java.time.Duration.ofMinutes(1), 4);
+
+        List<AgentEvent> first = new ArrayList<>();
+        assertThat(pool.run(request(dir, "hi"), first::add, new Cancellation())).isTrue();
+        List<AgentEvent> second = new ArrayList<>();
+        assertThat(pool.run(request(dir, "again"), second::add, new Cancellation())).isTrue();
+
+        assertThat(first.stream().filter(e -> e.type() == AgentEventType.RESULT).map(AgentEvent::payload))
+                .containsExactly("hello done via tool");
+        assertThat(second.stream().filter(e -> e.type() == AgentEventType.RESULT).map(AgentEvent::payload))
+                .containsExactly("hello done via tool");
+        String stdin = Files.readString(log);
+        assertThat(count(stdin, "\"method\":\"initialize\"")).isEqualTo(1);
+        assertThat(count(stdin, "\"method\":\"session/prompt\"")).isEqualTo(2);
+        pool.closeAll();
+    }
+
+    private static AgentRunRequest request(Path dir, String prompt) {
+        return new AgentRunRequest("s1", null, dir.toString(), prompt, "mock-model", List.of("*"), true, null, null)
+                .withCredential(new RunCredential("c1", "https://api.x.ai/v1", "xai-test", false));
+    }
+
+    private static int count(String haystack, String needle) {
+        int n = 0, at = 0;
+        while ((at = haystack.indexOf(needle, at)) >= 0) {
+            n++;
+            at += needle.length();
+        }
+        return n;
     }
 
     @Test

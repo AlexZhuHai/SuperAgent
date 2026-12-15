@@ -23,13 +23,56 @@ public final class ApiPaths {
 
     public static final String CONNECTORS = V1 + "/connectors";
 
+    /** Inbound callbacks of messaging channels: open to the internet, verified per channel. */
+    public static final String CHANNELS = V1 + "/channels";
+
+    /** How each messaging channel is doing (admins). */
+    public static final String ADMIN_CHANNEL_HEALTH = V1 + "/admin/channels/health";
+
+    /** Chat → project bindings (admins; the project page uses the same). */
+    public static final String ADMIN_CHAT_BINDINGS = V1 + "/admin/channel-chat-bindings";
+
+    /** How long received messages are kept, and the audited export of them (admins). */
+    public static final String ADMIN_CHANNEL_RETENTION = V1 + "/admin/channels/retention";
+    public static final String ADMIN_CHANNEL_EXPORT = V1 + "/admin/channels/export";
+    /** One message through a bound chat's group robot (admins). */
+    public static final String ADMIN_CHANNEL_ROBOT = V1 + "/admin/channels/robot-message";
+    /** Proactive messages waiting for approval, and a direct admin send with optional Files attachments. */
+    public static final String ADMIN_CHANNEL_APPROVALS = V1 + "/admin/channels/approvals";
+    public static final String ADMIN_CHANNEL_SEND = V1 + "/admin/channels/send";
+    /** Employees who authorized sending as themselves on a channel (admins). */
+    public static final String ADMIN_CHANNEL_EMPLOYEE_IDENTITY = V1 + "/admin/channels/employee-identity";
+
     public static final String TASKS = V1 + "/tasks";
 
     /** Work files: what agents produced (documents, images, videos). */
     public static final String FILES = V1 + "/files";
     public static final String PROJECTS = V1 + "/projects";
+    public static final String REQUIREMENTS = V1 + "/requirements";
+    public static final String REQUIREMENT_SOURCES = V1 + "/requirement-sources";
+    /** Where the company's requirements live and how the external tool is mapped (admins). */
+    public static final String ADMIN_REQUIREMENT_SOURCE = V1 + "/admin/requirement-source";
     /** How the company's and each project's names and terms are written (subtitles spell by it). */
     public static final String GLOSSARY = V1 + "/glossary";
+    /** The company's Workers, managed by admins. */
+    public static final String WORKERS = V1 + "/workers";
+    /** The tokens new Workers register with (the platform operator's; several may exist). */
+    public static final String WORKER_TOKENS = WORKERS + "/registration-tokens";
+    /** The signed-in employee's own computers (personal Workers). */
+    public static final String MY_COMPUTERS = V1 + "/my-computers";
+    /** The WebSocket endpoint for Worker registration and heartbeats; kept outside the Worker resource namespace. */
+    public static final String WORKER_CONNECT = V1 + "/worker/connect";
+    /**
+     * Where Workers installed before the endpoint moved still connect, and must keep connecting: it is also the way
+     * their self-update reaches them, so without it each one would have to be reinstalled by hand.
+     */
+    public static final String WORKER_CONNECT_LEGACY = WORKERS + "/connect";
+    /** A large file between the control plane and a Worker: a one-time slot, with the Worker's token. */
+    public static final String WORKER_TRANSFER = WORKERS + "/transfer";
+    /** A run's files, for its Worker's file MCP: with the run's own token (v0.4 §3). */
+    public static final String RUN_FILES = "/worker-api/runs/{run}/files";
+    /** A run's upload in parts: started, each part, finished. */
+    public static final String RUN_UPLOADS = RUN_FILES + "/uploads";
     public static final String FILE_FOLDERS = FILES + "/folders";
     public static final String PROJECT_FOLDERS = FILES + "/project-folders";
 
@@ -37,6 +80,14 @@ public final class ApiPaths {
     public static final String AUTOMATIONS = V1 + "/automations";
 
     public static final String AUTH = V1 + "/auth";
+    public static final String AUTH_PHONE_CODE = AUTH + "/phone/code";
+    public static final String AUTH_PHONE_LOGIN = AUTH + "/phone/login";
+    public static final String AUTH_PASSWORD_RESET = AUTH + "/password/reset";
+    /** Accepting an invitation: no account exists yet, so the token is the credential. */
+    public static final String AUTH_INVITATIONS = AUTH + "/invitations";
+    /** SSO sign-in: providers, start and callback (public; the state and the provider prove the caller). */
+    public static final String AUTH_SSO = AUTH + "/sso";
+    public static final String AUTH_LOGIN_OPTIONS = AUTH + "/login-options";
     /** The signed-in user's own account (avatar, password). */
     public static final String ACCOUNT = V1 + "/account";
 
@@ -54,27 +105,41 @@ public final class ApiPaths {
     /** "Confirm for me": the caller's rules and records. */
     public static final String PROXY_CONFIRM = V1 + "/proxy-confirm";
     /** Every proxy confirmation in the company (admins, read-only). */
-    public static final String ADMIN_PROXY_CONFIRM = V1 + "/admin/proxy-confirm";
 
     /** Everyone's token usage (admins). */
     public static final String ADMIN_USAGE = V1 + "/admin/usage";
 
     /** The organisation: managers and teams (admin). */
-    public static final String ORG = V1 + "/admin/org";
+    public static final String ORG = V1 + "/org";
+
+    /** The company's directory change callback: open to the internet, verified per provider and company. */
+    public static final String ORG_SYNC_CALLBACK = V1 + "/org-sync/callback";
+
+    /** The company's departments as every employee sees them (pickers: project visibility), without the member list. */
+    public static final String DIRECTORY = V1 + "/directory";
     /** Where Files keeps content: the store new files go to, and each store's settings (admin). */
     public static final String FILE_STORAGE = V1 + "/admin/file-storage";
     /** What each model that can run costs (admins). */
     public static final String ADMIN_MODEL_PRICES = V1 + "/admin/model-prices";
+    public static final String ADMIN_API_KEYS = V1 + "/admin/api-keys";
+    /** The models a chat may be switched to, for every signed-in user. */
+    public static final String CHAT_MODELS = V1 + "/chat-models";
 
     /** Model-vendor CLIs (claude, codex, ...) the runtime can call. */
     public static final String PROVIDERS = V1 + "/providers";
 
     /** Platform-wide default configuration (e.g. the Agent chat model). */
     public static final String SETTINGS = V1 + "/settings";
+
+    /** Company model-gateway policy (managed CLI list); admin write, same auth as other settings writes. */
+    public static final String SETTINGS_GATEWAY = SETTINGS + "/gateway";
+    public static final String LOGIN_SETTINGS = SETTINGS + "/login";
     /** Company-wide settings for outside systems (GitHub, Feishu); administrators only. */
     public static final String INTEGRATIONS = V1 + "/admin/integrations";
     /** The company logo; public, since the sign-in page shows it. */
     public static final String BRANDING_LOGO = V1 + "/branding/logo";
+    /** Whether a company logo replaces the bundled one (public: the sign-in page asks before anyone is signed in). */
+    public static final String BRANDING_CUSTOM = V1 + "/branding/custom";
 
     /** OAuth authorize/callback endpoints for connectors that use a provider handshake. */
     public static final String OAUTH = V1 + "/oauth";
@@ -82,12 +147,16 @@ public final class ApiPaths {
 
     /** Shared skills (working standards) that agents and tasks follow. */
     public static final String SKILLS = V1 + "/skills";
+    public static final String WORK_TYPES = V1 + "/worktypes";
 
     /** Messages received on the user's behalf (their Feishu bot, ...), triage, and extracted to-dos. */
     public static final String INBOX = V1 + "/inbox";
 
     /** The signed-in user's to-do home page: decisions, actions, finished work, heads-ups. */
     public static final String NOTICES = V1 + "/notices";
+
+    /** The company's audit trail: admins see all of it, a member only their own sign-ins. */
+    public static final String AUDIT = V1 + "/audit";
 
     /** Admin employee handover: preview and execute ownership transfer. */
     public static final String HANDOVER = V1 + "/admin/handover";

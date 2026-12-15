@@ -12,8 +12,9 @@ class SuperAgentDelegatesTest {
     void theChatCanDelegateAndManageFilesButNotProduceThem() {
         assertThat(SuperAgentService.CHAT_TOOLS).contains("mcp__superagent__start_task", "mcp__superagent__assign_task", "mcp__superagent__hire_member",
                 "mcp__superagent__file_find", "mcp__superagent__file_read", "mcp__superagent__file_delete");
-        assertThat(SuperAgentService.CHAT_TOOLS).doesNotContain("mcp__superagent__file_write", "mcp__superagent__file_save");
-        assertThat(McpGrants.WORK_TOOLS).contains("mcp__superagent__file_write", "mcp__superagent__file_get")
+        assertThat(SuperAgentService.CHAT_TOOLS).doesNotContain("mcp__superagent__file_write",
+                "mcp__" + McpGrants.FILES_SERVER + "__file_push");
+        assertThat(McpGrants.WORK_TOOLS).contains("mcp__superagent__file_write", "mcp__" + McpGrants.FILES_SERVER + "__file_pull")
                 .doesNotContain("mcp__superagent__file_delete");
     }
 
@@ -44,9 +45,9 @@ class SuperAgentDelegatesTest {
     void theChatPromptSaysToDelegate() {
         String prompt = SuperAgentPrompts.chat(6);
         // It chats by default; work that takes reading, producing or time becomes a task, only after the user confirms it.
-        assertThat(prompt).contains("默认就是聊天", "可能运行很久", "绝不跳过确认直接建", "任务参数", "执行者", "目前尚未创建任务",
+        assertThat(prompt).contains("默认就是聊天", "几分钟以上", "绝不跳过确认直接建", "任务参数", "执行者", "目前尚未创建任务",
                 "理解一下，后面会用到", "start_task", "propose_plan", "确认执行").doesNotContain("%d", "%1$s");
-        assertThat(SuperAgentPrompts.TURN_CHECK).contains("start_task", "绝不建任务", "直接列任务参数");
+        assertThat(SuperAgentPrompts.TURN_CHECK).contains("start_task", "绝不建任务", "先问一句要不要建任务");
         assertThat(SuperAgentPrompts.background(6)).contains("propose_plan");
     }
 
@@ -59,23 +60,24 @@ class SuperAgentDelegatesTest {
         var round = new McpGrants.Grant("t", McpGrants.Kind.SUPER, "ada", null, "sa", null, null, null);
 
         // The reply that starts it ("m") comes along, for the task card under it.
-        org.mockito.Mockito.when(service.startTask("ada", null, "做 PPT", "按风格做", "m", "general", java.util.List.of())).thenReturn("t1");
+        org.mockito.Mockito.when(service.startTask("ada", null, "做 PPT", "按风格做", "m", "general", java.util.List.of(), null, CodeSpec.NONE)).thenReturn("t1");
         assertThat(tools.call(chat, "start_task", args).text()).contains("t1");
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> tools.call(round, "start_task", args)).hasMessageContaining("聊天");
     }
 
     @Test
-    void aTaskMustSayWhetherItIsCoding() throws Exception {
+    void aTaskMustSayWhichKindItIs() throws Exception {
         var json = new com.fasterxml.jackson.databind.ObjectMapper();
-        assertThat(com.superagent.task.TaskKinds.require(json.readTree("{\"kind\":\" Coding \"}"))).isEqualTo("coding");
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> com.superagent.task.TaskKinds.require(json.readTree("{}")))
+        var kinds = com.superagent.task.TaskKinds.core();
+        assertThat(kinds.require(json.readTree("{\"kind\":\" Worktype \"}"))).isEqualTo("worktype");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> kinds.require(json.readTree("{}")))
                 .isInstanceOf(com.superagent.runtime.mcp.McpToolException.class);
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> com.superagent.task.TaskKinds.require(json.readTree("{\"kind\":\"writing\"}")))
-                .hasMessageContaining("coding、general、complex、subtitle 或 article");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> kinds.require(json.readTree("{\"kind\":\"writing\"}")))
+                .hasMessageContaining("worktype 或 general");
     }
 
     @Test
-    void theUserCanSayWhichProjectAndWhichAgentANewMemberBelongsTo() throws Exception {
+    void theUserCanSayWhichGroupAMemberGoesIn() throws Exception {
         SuperAgentService service = org.mockito.Mockito.mock(SuperAgentService.class);
         SuperAgentTools tools = new SuperAgentTools(service, null);
         var json = new com.fasterxml.jackson.databind.ObjectMapper();
@@ -83,24 +85,18 @@ class SuperAgentDelegatesTest {
         com.superagent.core.agent.Agent hired = org.mockito.Mockito.mock(com.superagent.core.agent.Agent.class);
         org.mockito.Mockito.when(hired.id()).thenReturn("a2");
         org.mockito.Mockito.when(hired.name()).thenReturn("小张");
-        org.mockito.Mockito.when(service.hire("ada", "小张", "做调研", null, null, java.util.List.of(), "p1", "a1")).thenReturn(hired);
-        org.mockito.Mockito.when(service.describePlace("ada", "a2")).thenReturn("项目：增长；上级：组长");
+        org.mockito.Mockito.when(service.hire("ada", "小张", "做调研", null, null, java.util.List.of(), "增长")).thenReturn(hired);
+        org.mockito.Mockito.when(service.describePlace("ada", "a2")).thenReturn("分组：增长");
 
-        var hire = json.readTree("{\"name\":\"小张\",\"persona\":\"做调研\",\"project_id\":\"p1\",\"parent_id\":\"a1\"}");
-        assertThat(tools.call(chat, "hire_member", hire).text()).contains("小张", "项目：增长；上级：组长");
+        var hire = json.readTree("{\"name\":\"小张\",\"persona\":\"做调研\",\"group\":\"增长\"}");
+        assertThat(tools.call(chat, "hire_member", hire).text()).contains("小张", "分组：增长");
 
-        // An existing member moves without a plan; "none" takes it out again.
-        org.mockito.Mockito.when(service.place("ada", "a2", "none", null)).thenReturn(hired);
-        assertThat(tools.call(chat, "place_member", json.readTree("{\"id\":\"a2\",\"project_id\":\"none\"}")).text()).contains("已调整");
+        // An existing member moves without a plan; "none" takes it out again; a group is required.
+        org.mockito.Mockito.when(service.place("ada", "a2", "none")).thenReturn(hired);
+        assertThat(tools.call(chat, "place_member", json.readTree("{\"id\":\"a2\",\"group\":\"none\"}")).text()).contains("已调整");
         assertThat(tools.call(chat, "place_member", json.readTree("{\"id\":\"a2\"}")).error()).isTrue();
-        // A project that isn't the user's comes back as an error the agent can read, not a failure of the round.
-        org.mockito.Mockito.when(service.place("ada", "a2", "nope", null))
-                .thenThrow(new com.superagent.core.error.NotFoundException("没有这个项目") { });
-        var missing = tools.call(chat, "place_member", json.readTree("{\"id\":\"a2\",\"project_id\":\"nope\"}"));
-        assertThat(missing.error()).isTrue();
-        assertThat(missing.text()).contains("没有这个项目");
 
-        assertThat(SuperAgentService.CHAT_TOOLS).contains("mcp__superagent__place_member", "mcp__superagent__list_projects");
+        assertThat(SuperAgentService.CHAT_TOOLS).contains("mcp__superagent__place_member").doesNotContain("mcp__superagent__list_projects");
         assertThat(SuperAgentService.EXTERNAL_ROUND_TOOLS).doesNotContain("mcp__superagent__place_member"); // messages can't reorganize the team
     }
 }

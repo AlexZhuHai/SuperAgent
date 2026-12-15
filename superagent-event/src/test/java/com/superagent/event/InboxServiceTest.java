@@ -7,7 +7,7 @@ import com.superagent.core.inbox.InboxEvent;
 import com.superagent.core.inbox.InboxEventStore;
 import com.superagent.core.inbox.InboxNotifyRequested;
 import com.superagent.core.inbox.InboxProcessor;
-import com.superagent.core.org.OrgStore;
+import com.superagent.core.org.OrgDirectory;
 import com.superagent.core.user.User;
 import com.superagent.core.user.UserSource;
 import com.superagent.core.user.UserStore;
@@ -52,7 +52,26 @@ class InboxServiceTest {
                     .sorted(Comparator.comparing(InboxEvent::receivedAt)).limit(limit).toList();
         }
         @Override public List<InboxEvent> recent(String owner, int limit) { return List.copyOf(rows.values()); }
+        @Override public List<InboxEvent> deliverable(String owner, Instant after, String afterId, int limit) {
+            return rows.values().stream()
+                    .filter(e -> e.owner().equals(owner))
+                    .filter(e -> e.receivedAt().isAfter(after)
+                            || (e.receivedAt().equals(after) && e.id().compareTo(afterId) > 0))
+                    .sorted(Comparator.comparing(InboxEvent::receivedAt).thenComparing(InboxEvent::id))
+                    .limit(limit).toList();
+        }
+        @Override public List<InboxEvent> deliverableProject(String projectId, Instant after, String afterId, int limit) {
+            return List.of();
+        }
+        @Override public List<InboxEvent> export(Instant from, Instant to, String owner, int limit) {
+            return List.of();
+        }
         @Override public Optional<InboxEvent> findEvent(String id) { return Optional.ofNullable(rows.get(id)); }
+        @Override public List<InboxEvent> findByExternal(String source, String externalId) {
+            return rows.values().stream()
+                    .filter(e -> e.source().equals(source) && e.externalId().equals(externalId))
+                    .toList();
+        }
         @Override public int deleteBefore(Instant cutoff) { return 0; }
     }
 
@@ -65,13 +84,9 @@ class InboxServiceTest {
     }
 
     /** ada reports to boss (shown as 老板 at the source); intern reports to ada. */
-    private static final class Org implements OrgStore {
-        @Override public Optional<String> manager(String u) { return Optional.ofNullable(managers().get(u)); }
+    private static final class Org implements OrgDirectory {
         @Override public Map<String, String> managers() { return Map.of("ada", "boss", "intern", "ada"); }
-        @Override public void setManager(String u, String m) { }
-        @Override public List<String> teams(String u) { return List.of(); }
-        @Override public Map<String, List<String>> memberships() { return Map.of(); }
-        @Override public void setTeams(String u, List<String> t) { }
+        @Override public List<String> departmentPaths(String userId) { return List.of(); }
     }
 
     private static final class Users implements UserStore {
@@ -124,7 +139,24 @@ class InboxServiceTest {
     }
 
     @Test
-    void urgentRunsAtOnceHourlyAndDigestRunOnSchedule() {
+    void aRecallMarksEveryStoredCopyInPlace() {
+        Events events = new Events();
+        InboxService inbox = new InboxService(null, events, new Sources(), new Recorder(), new Org(), new Users(), 30);
+        Instant now = Instant.now();
+        events.rows.put("m1", msg("m1", "group", false, "同事", "旧消息"));
+        events.rows.put("m1-2", new InboxEvent("m1-2", "ada", "feishu", "m1", "c", "群", "group", null,
+                "ou_同事", "同事", "旧消息", false, null, EventPriority.P2, null, false, null, now, now, now));
+        events.rows.put("m2", msg("m2", "group", false, "同事", "另一条"));
+
+        assertThat(inbox.markRecalled("feishu", "m1", now)).isEqualTo(2);
+        assertThat(events.rows.get("m1").recalledAt()).isEqualTo(now);
+        assertThat(events.rows.get("m1-2").recalledAt()).isEqualTo(now);
+        assertThat(events.rows.get("m2").recalledAt()).isNull();
+        assertThat(inbox.markRecalled("feishu", "m1", now.plusSeconds(1))).isZero(); // already marked
+    }
+
+    @Test
+    void urgentRunsAtOnceAndQuietConversationsAreHandledTogether() {
         Events events = new Events();
         Sources sources = new Sources();
         Recorder processor = new Recorder();
@@ -133,19 +165,27 @@ class InboxServiceTest {
         List<String> pushed = new ArrayList<>();
         inbox.registerNotifier(EventSource.FEISHU, (s, text) -> pushed.add(text));
 
+        // 08:00 local: the messages arrive now, so the time a tick sees lines up with them.
+        Instant eight = ZonedDateTime.of(2026, 11, 5, 8, 0, 0, 0, ZoneId.of("Asia/Shanghai")).toInstant();
+        inbox.useClock(() -> eight);
         inbox.ingest(sources.rows.get("ada"), msg("a", "p2p", true, "老板", "今天必须上线"), false, false);
         inbox.ingest(sources.rows.get("ada"), msg("a", "p2p", true, "老板", "今天必须上线"), false, false); // redelivery
         inbox.ingest(sources.rows.get("ada"), msg("b", "p2p", true, "同事", "帮忙 review"), false, false);
         inbox.ingest(sources.rows.get("ada"), msg("c", "group", false, "同事", "周五团建"), false, false);
         assertThat(events.rows).hasSize(3);
 
-        // 08:00 local: P0 + the first hourly window run; the 09:00 digest hasn't come yet.
-        Instant eight = ZonedDateTime.of(2026, 11, 5, 8, 0, 0, 0, ZoneId.of("Asia/Shanghai")).toInstant();
+        // Urgent goes at once; the P1 conversation just got a message, so it is not handed over yet.
         inbox.tick(eight);
-        assertThat(processor.calls).containsExactly("P0:1", "P1:1");
+        assertThat(processor.calls).containsExactly("P0:1");
         assertThat(pushed).containsExactly("紧急");
-        inbox.tick(eight.plusSeconds(600));
-        assertThat(processor.calls).hasSize(2); // nothing pending, hour not up
+        inbox.tick(eight.plusSeconds(600)); // 08:10: still talking
+        assertThat(processor.calls).hasSize(1);
+
+        // 08:31: the conversation has been quiet for 30 minutes — hand its messages over as one batch.
+        inbox.tick(eight.plusSeconds(31 * 60));
+        assertThat(processor.calls).containsExactly("P0:1", "P1:1");
+        inbox.tick(eight.plusSeconds(31 * 60 + 60));
+        assertThat(processor.calls).hasSize(2); // nothing pending
 
         inbox.tick(eight.plusSeconds(3600 + 60)); // 09:01: digest
         assertThat(processor.calls).containsExactly("P0:1", "P1:1", "P2:1");
@@ -153,9 +193,20 @@ class InboxServiceTest {
         inbox.tick(eight.plusSeconds(3600 + 120));
         assertThat(processor.calls).hasSize(3); // once a day
 
-        // SuperAgent asks to tell the owner something: it goes out through their source.
+        // SuperAgent asks to tell the owner something: it goes out through their source, and is kept as sent.
+        List<com.superagent.core.notify.NotificationLog> kept = new ArrayList<>();
+        inbox.setNotificationLog(new com.superagent.core.notify.NotificationLogStore() {
+            @Override public void save(com.superagent.core.notify.NotificationLog n) { kept.add(n); }
+            @Override public java.util.Optional<com.superagent.core.notify.NotificationLog> find(String id) {
+                return kept.stream().filter(n -> n.id().equals(id)).findFirst();
+            }
+            @Override public List<com.superagent.core.notify.NotificationLog> recent(String owner, int limit) { return kept; }
+        });
         inbox.onNotify(new InboxNotifyRequested("ada", "老板在等你回复"));
         assertThat(pushed).containsExactly("紧急", "老板在等你回复");
+        assertThat(kept).extracting(com.superagent.core.notify.NotificationLog::status)
+                .endsWith(com.superagent.core.notify.NotificationLog.SENT);
+        assertThat(kept).extracting(com.superagent.core.notify.NotificationLog::channel).contains("feishu");
         assertThat(events.rows.values()).filteredOn(InboxEvent::processed).extracting(InboxEvent::handling)
                 .containsOnly("delivered");
     }

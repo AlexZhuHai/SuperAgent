@@ -1,0 +1,789 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>多租户与权限</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<style>
+/* Layout: one reading column; the two figures break out to a wide canvas that scrolls sideways on phones.
+   Palette follows the product UI: neutral greys with the logo blue, used only for what this architecture adds. */
+:root {
+  --paper: #f6f7f9;
+  --surface: #ffffff;
+  --ink: #14171d;
+  --muted: #5a606c;
+  --line: #dde0e6;
+  --line-strong: #b9bec8;
+  --brand: #2457f5;
+  --brand-ink: #1a3fb8;
+  --brand-soft: #e9effe;
+  --brand-line: #a9bdf8;
+  --trust-hi: #f0f4fe;
+  --trust-mid: #f0f1f4;
+  --trust-low: #fff5ea;
+  --trust-low-line: #d99a55;
+
+  --font-ui: "IBM Plex Sans", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --paper: #0f1115;
+    --surface: #171a20;
+    --ink: #e7e9ee;
+    --muted: #9aa1ad;
+    --line: #2a2f38;
+    --line-strong: #3d4450;
+    --brand: #7f9dff;
+    --brand-ink: #a9bcff;
+    --brand-soft: #1b2440;
+    --brand-line: #3a4f8f;
+    --trust-hi: #141b2e;
+    --trust-mid: #1b1e25;
+    --trust-low: #2a1f13;
+    --trust-low-line: #a8743a;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --paper: #0f1115;
+  --surface: #171a20;
+  --ink: #e7e9ee;
+  --muted: #9aa1ad;
+  --line: #2a2f38;
+  --line-strong: #3d4450;
+  --brand: #7f9dff;
+  --brand-ink: #a9bcff;
+  --brand-soft: #1b2440;
+  --brand-line: #3a4f8f;
+  --trust-hi: #141b2e;
+  --trust-mid: #1b1e25;
+  --trust-low: #2a1f13;
+  --trust-low-line: #a8743a;
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 15px;
+  line-height: 1.65;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+.page { max-width: 1180px; margin: 0 auto; padding-block: 40px 72px; display: grid; gap: 44px; }
+.prose { max-width: none; }
+h1 { font-size: 30px; line-height: 1.25; margin: 0 0 10px; font-weight: 600; letter-spacing: -0.01em; text-wrap: balance; }
+h2 { font-size: 19px; line-height: 1.35; margin: 0 0 6px; font-weight: 600; text-wrap: balance; }
+p { margin: 0; }
+.lede { color: var(--muted); }
+.eyebrow { font-family: var(--font-mono); font-size: 11.5px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); margin-bottom: 8px; }
+section { display: grid; gap: 14px; }
+
+/* ---------- figure shell ---------- */
+figure { margin: 0; display: grid; gap: 10px; }
+.canvas { overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 18px; }
+figcaption { font-size: 13px; color: var(--muted); }
+.legend { display: flex; flex-wrap: wrap; gap: 8px 18px; font-size: 12.5px; color: var(--muted); }
+.legend span { display: inline-flex; align-items: center; gap: 7px; }
+.sw { width: 18px; height: 12px; border: 1px solid var(--line-strong); background: var(--surface); display: inline-block; }
+.sw--new { background: var(--brand-soft); border-color: var(--brand); }
+.sw--plan { background: transparent; border-style: dashed; }
+.sw--hi { background: var(--trust-hi); border-color: var(--brand-line); }
+.sw--mid { background: var(--trust-mid); }
+.sw--low { background: var(--trust-low); border: 1px dashed var(--trust-low-line); }
+
+/* ---------- figure 1: the layered stack ---------- */
+.arch { display: grid; grid-template-columns: minmax(0, 1fr) 176px; gap: 12px; min-width: 1100px; }
+.stack { display: grid; }
+.layer { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 10px; }
+.layer-name {
+  background: var(--ink); color: var(--paper); border-radius: 3px;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+  text-align: center; padding: 10px 6px; font-weight: 600; font-size: 14px; line-height: 1.3;
+}
+.layer-name small { font-weight: 400; font-size: 11px; opacity: 0.72; }
+.layer-body { border: 1px solid var(--line-strong); background: var(--surface); border-radius: 3px; padding: 10px; display: grid; gap: 8px; }
+.layer--control .layer-body { background: var(--trust-hi); border-color: var(--brand-line); }
+.layer--run .layer-body { background: var(--trust-mid); }
+.row { display: grid; gap: 8px; grid-template-columns: repeat(var(--n, 4), minmax(0, 1fr)); }
+.group { display: grid; grid-template-columns: 70px minmax(0, 1fr); gap: 8px; }
+.group-name { display: flex; align-items: center; justify-content: center; text-align: center; font-size: 12px; color: var(--muted); border-right: 1px solid var(--line-strong); padding-right: 6px; line-height: 1.35; }
+.cell {
+  border: 1px solid var(--line-strong); background: var(--surface); border-radius: 2px;
+  padding: 7px 10px; min-height: 46px; display: flex; flex-direction: column; justify-content: center; gap: 1px;
+}
+.cell b { font-size: 13px; font-weight: 600; line-height: 1.35; }
+.cell span { font-size: 11.5px; color: var(--muted); line-height: 1.4; }
+.cell--new { background: var(--brand-soft); border-color: var(--brand); }
+.cell--new b { color: var(--brand-ink); }
+.cell--plan { background: transparent; border-style: dashed; }
+.cell--plan b { color: var(--muted); }
+.link {
+  display: flex; align-items: center; gap: 10px; margin-left: 102px; padding: 7px 0;
+  font-family: var(--font-mono); font-size: 11.5px; color: var(--muted);
+}
+.link svg { flex: none; width: 10px; height: 22px; }
+.link svg path { stroke: var(--line-strong); fill: none; stroke-width: 1.4; }
+.link b { font-weight: 500; color: var(--ink); }
+
+/* nodes inside the runtime layer */
+.node { border: 1px solid var(--line-strong); background: var(--surface); border-radius: 2px; padding: 8px; display: grid; gap: 7px; }
+.node-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 12.5px; font-weight: 600; }
+.tag { font-family: var(--font-mono); font-size: 11px; font-weight: 500; padding: 0 6px; border: 1px solid var(--brand); color: var(--brand-ink); background: var(--brand-soft); border-radius: 2px; }
+.tag--plain { border-color: var(--line-strong); color: var(--muted); background: transparent; }
+.node-body { display: grid; grid-template-columns: 104px minmax(0, 1fr); gap: 7px; }
+.node-left { display: grid; gap: 7px; }
+.node .cell { min-height: 40px; padding: 5px 8px; }
+.sandboxes { border: 1px dashed var(--trust-low-line); background: var(--trust-low); border-radius: 2px; padding: 6px; display: grid; gap: 5px; }
+.sandboxes > small { font-size: 11px; color: var(--muted); text-align: center; line-height: 1.3; }
+.sbx { border: 1px solid var(--trust-low-line); background: var(--surface); border-radius: 2px; padding: 3px 8px; font-size: 12px; line-height: 1.45; }
+.sbx em { display: block; font-style: normal; color: var(--muted); font-size: 11px; }
+
+/* the column that runs through every layer */
+.side { display: grid; grid-template-rows: auto 1fr 1fr; gap: 10px; }
+.side-title { background: var(--ink); color: var(--paper); border-radius: 3px; text-align: center; font-weight: 600; font-size: 14px; padding: 10px 6px; }
+.side-box { border: 1px solid var(--line-strong); background: var(--surface); border-radius: 3px; padding: 10px; display: grid; gap: 7px; align-content: start; }
+.side-box h3 { margin: 0 0 2px; font-size: 13px; font-weight: 600; }
+.side-box .cell { min-height: 0; }
+
+/* ---------- figure 2: multi-machine deployment (inline SVG) ---------- */
+.deploy { display: block; width: 100%; min-width: 1080px; height: auto; }
+.deploy text { font-family: var(--font-ui); fill: var(--ink); font-size: 13px; }
+.deploy .t-s { fill: var(--muted); font-size: 11.5px; }
+.deploy .t-b { font-weight: 600; }
+.deploy .t-zone { font-weight: 600; font-size: 13px; fill: var(--muted); letter-spacing: 0.02em; paint-order: stroke; stroke: var(--trust-mid); stroke-width: 8px; stroke-linejoin: round; }
+.deploy .t-zone--hi { stroke: var(--trust-hi); }
+.deploy .t-brand { fill: var(--brand-ink); }
+.deploy .t-mono { font-family: var(--font-mono); font-size: 11.5px; }
+.deploy .zone-hi { fill: var(--trust-hi); stroke: var(--brand-line); }
+.deploy .zone-run { fill: var(--trust-mid); stroke: var(--line-strong); }
+.deploy .zone-ext { fill: none; stroke: var(--line-strong); stroke-dasharray: 5 4; }
+.deploy .box { fill: var(--surface); stroke: var(--line-strong); }
+.deploy .box-new { fill: var(--brand-soft); stroke: var(--brand); }
+.deploy .box-mid { fill: var(--trust-mid); stroke: var(--line-strong); }
+.deploy .zone-low { fill: var(--trust-low); stroke: var(--trust-low-line); stroke-dasharray: 5 3; }
+.deploy .sbx { fill: var(--surface); stroke: var(--trust-low-line); }
+.deploy .ln { stroke: var(--muted); stroke-width: 1.5; fill: none; }
+.deploy .ln-brand { stroke: var(--brand); stroke-width: 1.5; fill: none; }
+.deploy .ln-warm { stroke: var(--trust-low-line); stroke-width: 1.5; fill: none; stroke-dasharray: 6 4; }
+.deploy .ah { fill: var(--muted); }
+.deploy .ah-brand { fill: var(--brand); }
+.deploy .ah-warm { fill: var(--trust-low-line); }
+.deploy .badge { fill: var(--ink); }
+.deploy .badge-t { fill: var(--paper); font-family: var(--font-mono); font-size: 11px; font-weight: 500; }
+
+ol.flows { margin: 0; padding: 0; list-style: none; display: grid; gap: 8px; font-size: 14px; }
+ol.flows li { display: grid; grid-template-columns: 26px minmax(0, 1fr); gap: 10px; align-items: baseline; }
+ol.flows .n { width: 20px; height: 20px; border-radius: 50%; background: var(--ink); color: var(--paper); font-family: var(--font-mono); font-size: 11px; display: inline-grid; place-items: center; transform: translateY(3px); }
+
+/* ---------- tables ---------- */
+.table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); }
+table { border-collapse: collapse; width: 100%; min-width: 860px; font-size: 13.5px; }
+th, td { text-align: left; vertical-align: top; padding: 10px 14px; border-bottom: 1px solid var(--line); line-height: 1.55; }
+th { font-size: 12px; font-weight: 600; color: var(--muted); letter-spacing: 0.04em; background: var(--paper); }
+tr:last-child td { border-bottom: 0; }
+td:first-child { font-weight: 600; white-space: nowrap; }
+.pill { display: inline-block; font-size: 11.5px; font-weight: 600; padding: 1px 8px; border-radius: 999px; white-space: nowrap; }
+.pill--hi { background: var(--brand-soft); color: var(--brand-ink); }
+.pill--mid { background: var(--trust-mid); color: var(--muted); border: 1px solid var(--line-strong); }
+.pill--low { background: var(--trust-low); color: var(--ink); border: 1px dashed var(--trust-low-line); }
+
+.modes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.mode { border-top: 2px solid var(--ink); padding-top: 10px; display: grid; gap: 6px; align-content: start; }
+.mode h3 { margin: 0; font-size: 15px; font-weight: 600; }
+.mode p { font-size: 14px; color: var(--muted); }
+@media (max-width: 720px) {
+  .modes { grid-template-columns: 1fr; }
+  h1 { font-size: 25px; }
+}
+
+/* ---------- document ---------- */
+.doc-head { display: grid; gap: 14px; }
+.meta { display: flex; flex-wrap: wrap; gap: 8px 28px; margin: 4px 0 0; font-size: 13px; }
+.meta div { display: flex; gap: 8px; }
+.meta dt { color: var(--muted); }
+.meta dd { margin: 0; font-weight: 500; }
+.toc { border-top: 2px solid var(--ink); border-bottom: 1px solid var(--line); padding-block: 12px 14px; }
+.toc-title { font-family: var(--font-mono); font-size: 11.5px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); margin-bottom: 8px; }
+.toc ol { margin: 0; padding-left: 22px; columns: 5 150px; column-gap: 24px; font-size: 14px; }
+.toc li { break-inside: avoid; padding-block: 2px; }
+.toc a { color: var(--ink); text-decoration: none; border-bottom: 1px solid var(--line-strong); }
+.toc a:hover, .toc a:focus-visible { color: var(--brand-ink); border-color: var(--brand); outline: none; }
+section[id] { scroll-margin-top: 16px; }
+section[id] > h2 { font-size: 23px; display: flex; align-items: baseline; gap: 12px; margin: 0; padding-top: 6px; border-top: 1px solid var(--line); padding-block-start: 22px; }
+.num { font-family: var(--font-mono); font-size: 14px; font-weight: 500; color: var(--brand-ink); min-width: 1.6em; }
+h3 { font-size: 16.5px; font-weight: 600; margin: 14px 0 0; text-wrap: balance; }
+.stack-text { display: grid; gap: 10px; }
+code { font-family: var(--font-mono); font-size: 0.88em; background: var(--trust-mid); border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; }
+td code { white-space: nowrap; }
+ul.tight, ol.tight { margin: 0; padding-left: 20px; display: grid; gap: 6px; }
+.tag-inline { font-family: var(--font-mono); font-size: 11px; font-weight: 500; vertical-align: 2px; padding: 1px 6px; border: 1px solid var(--line-strong); color: var(--muted); border-radius: 2px; margin-left: 6px; }
+/* Implementation status: what this design says against the code as it stands. */
+.st { display: inline-block; font-family: var(--font-mono); font-size: 10.5px; font-weight: 500; padding: 0 6px; border-radius: 2px; border: 1px solid var(--line-strong); color: var(--muted); white-space: nowrap; }
+.st-done { border-color: #2f7d4f; color: #2f7d4f; background: rgba(47, 125, 79, .08); }
+.st-part { border-color: #9a6b16; color: #8a5c10; background: rgba(154, 107, 22, .08); }
+.st-todo { border-color: var(--line-strong); color: var(--muted); }
+table tr.grp td { background: var(--paper); font-family: var(--font-mono); font-size: 11.5px; font-weight: 500; color: var(--muted); letter-spacing: 0.06em; padding-block: 6px; }
+.goals { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0; border-top: 1px solid var(--line); border-left: 1px solid var(--line); background: var(--surface); }
+.goal { padding: 14px 16px; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); display: grid; gap: 4px; align-content: start; }
+.goal b { font-size: 14.5px; }
+.goal span { font-size: 13.5px; color: var(--muted); line-height: 1.55; }
+table.terms td:first-child, table.modules td:first-child { white-space: nowrap; }
+td.lv { font-family: var(--font-mono); font-weight: 500; color: var(--muted); }
+pre.code { margin: 0; overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 16px 18px; font-size: 13px; line-height: 1.6; }
+pre.code code { background: none; border: 0; padding: 0; font-size: inherit; white-space: pre; }
+.note { font-size: 13.5px; color: var(--muted); border-left: 2px solid var(--line-strong); padding-left: 12px; }
+ol.steps { margin: 0; padding: 0; list-style: none; counter-reset: st; display: grid; gap: 10px; }
+ol.steps li { counter-increment: st; position: relative; padding-left: 36px; font-size: 14.5px; }
+ol.steps li::before { content: counter(st); position: absolute; left: 0; top: 1px; font-family: var(--font-mono); font-size: 12px; width: 22px; height: 22px; border-radius: 50%; border: 1px solid var(--line-strong); display: grid; place-items: center; color: var(--muted); }
+ol.phases { margin: 0; padding: 0; list-style: none; display: grid; gap: 0; border-top: 1px solid var(--line); }
+ol.phases li { display: grid; grid-template-columns: 90px minmax(0, 1fr); gap: 16px; padding-block: 14px; border-bottom: 1px solid var(--line); }
+.ph { font-family: var(--font-mono); font-size: 12.5px; color: var(--brand-ink); padding-top: 2px; }
+ol.phases div { display: grid; gap: 4px; }
+ol.phases b { font-size: 15px; }
+ol.phases span:not(.ph) { font-size: 14px; color: var(--muted); }
+
+/* sequence diagram */
+.seq { display: block; width: 100%; min-width: 1040px; height: auto; }
+.seq text { font-family: var(--font-ui); fill: var(--ink); font-size: 13px; }
+.seq .t-b { font-weight: 600; }
+.seq .t-s { fill: var(--muted); font-size: 11.5px; }
+.seq .m { font-size: 12px; fill: var(--ink); }
+.seq .halo { paint-order: stroke; stroke: var(--surface); stroke-width: 7px; stroke-linejoin: round; }
+.seq .lane { fill: var(--surface); stroke: var(--line-strong); }
+.seq .lane-hi { fill: var(--trust-hi); stroke: var(--brand-line); }
+.seq .lane-mid { fill: var(--trust-mid); stroke: var(--line-strong); }
+.seq .lane-low { fill: var(--trust-low); stroke: var(--trust-low-line); stroke-dasharray: 5 3; }
+.seq .life { stroke: var(--line-strong); stroke-dasharray: 3 4; }
+.seq .msg { stroke: var(--muted); stroke-width: 1.5; }
+.seq .msg-b { stroke: var(--brand); stroke-width: 1.5; }
+.seq .ret { stroke: var(--muted); stroke-width: 1.2; stroke-dasharray: 5 4; }
+.seq .note { fill: var(--surface); stroke: var(--line-strong); }
+.seq .ah { fill: var(--muted); }
+.seq .ah-brand { fill: var(--brand); }
+@media (max-width: 720px) {
+  .goals { grid-template-columns: 1fr; }
+  ol.phases li { grid-template-columns: 1fr; gap: 4px; }
+}
+
+/* section 2: three tiers, components, rationale */
+.tiers { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.tier { border: 1px solid var(--line-strong); border-radius: 4px; background: var(--surface); padding: 14px 16px; display: grid; gap: 10px; align-content: start; }
+.tier--hi { background: var(--trust-hi); border-color: var(--brand-line); }
+.tier--mid { background: var(--trust-mid); }
+.tier--low { background: var(--trust-low); border: 1px dashed var(--trust-low-line); }
+.tier-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.tier-head b { font-size: 17px; }
+.tier-n { font-family: var(--font-mono); font-size: 11.5px; color: var(--muted); }
+.tier-head .pill { margin-left: auto; }
+.tier-what { font-size: 14px; font-weight: 500; }
+.tier dl { margin: 0; display: grid; grid-template-columns: 34px minmax(0, 1fr); gap: 6px 10px; font-size: 13.5px; }
+.tier dt { color: var(--muted); }
+.tier dd { margin: 0; line-height: 1.55; }
+table.comps td:nth-child(2) { font-weight: 600; white-space: nowrap; }
+table.comps td:first-child { font-weight: 400; }
+table.comps tr.grp td { background: var(--paper); font-family: var(--font-mono); font-size: 11.5px; font-weight: 500; color: var(--muted); letter-spacing: 0.06em; padding-block: 6px; }
+.why { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0; border-top: 2px solid var(--ink); }
+.why div { padding: 12px 16px 12px 0; display: grid; gap: 4px; align-content: start; }
+.why div + div { padding-left: 16px; border-left: 1px solid var(--line); }
+.why b { font-size: 14.5px; }
+.why span { font-size: 13.5px; color: var(--muted); line-height: 1.55; }
+@media (max-width: 860px) {
+  .tiers, .why { grid-template-columns: 1fr; }
+  .why div + div { padding-left: 0; border-left: 0; border-top: 1px solid var(--line); }
+}
+</style>
+<style>
+.prose ul { margin: 0; padding-left: 1.2em; display: grid; gap: 6px; }
+</style>
+<style>
+.flow { display: block; width: 100%; min-width: 1040px; height: auto; }
+.flow text { font-family: var(--font-ui); fill: var(--ink); font-size: 13px; }
+.flow .t-b { font-weight: 600; }
+.flow .t-s { fill: var(--muted); font-size: 11.5px; }
+.flow .t-mono { font-family: var(--font-mono); font-size: 11.5px; fill: var(--muted); }
+.flow .zone-hi { fill: var(--trust-hi); stroke: var(--brand-line); }
+.flow .zone-run { fill: var(--trust-mid); stroke: var(--line-strong); }
+.flow .box { fill: var(--surface); stroke: var(--line-strong); }
+.flow .box-new { fill: var(--brand-soft); stroke: var(--brand); }
+.flow .zone-low { fill: var(--trust-low); stroke: var(--trust-low-line); stroke-dasharray: 5 3; }
+.flow .ln { stroke: var(--muted); stroke-width: 1.5; fill: none; }
+.flow .ln-b { stroke: var(--brand); stroke-width: 1.5; fill: none; }
+.flow .ah { fill: var(--muted); }
+.flow .ah-b { fill: var(--brand); }
+.flow .halo { paint-order: stroke; stroke: var(--surface); stroke-width: 6px; stroke-linejoin: round; }
+.flow .halo-run { paint-order: stroke; stroke: var(--trust-mid); stroke-width: 6px; stroke-linejoin: round; }
+</style>
+
+</head>
+<body>
+<div class="page">
+  <header class="doc-head">
+    <div class="eyebrow">技术方案 · v0.6</div>
+    <h1>多租户与权限</h1>
+    <dl class="meta">
+      <div><dt>状态</dt><dd>阶段一已实现 · 认证、组织同步、隔离与审计的主链路已落地；差距与剩余项见第 3、14 节</dd></div>
+      <div><dt>读者</dt><dd>研发团队 · 运维</dd></div>
+      <div><dt>范围</dt><dd>公司作为租户：公司与超级管理员、认证（账号密码 / 手机验证码 / 多渠道 SSO）、组织信息自动或手工同步、三档角色与资源权限、统一隔离与审计</dd></div>
+      <div><dt>边界</dt><dd>只设计公司维度。公司内的超级管理员是「老板」，不是平台超管；平台级系统管理员是另一套系统，不在本文内；不做跨公司共享</dd></div>
+    </dl>
+  </header>
+
+  <nav class="toc" aria-label="目录">
+    <div class="toc-title">目录</div>
+    <ol>
+      <li><a href="#s1">目标与边界</a></li>
+      <li><a href="#s2">功能说明与验证</a></li>
+      <li><a href="#s3">现状与实施进度</a></li>
+      <li><a href="#s4">租户模型</a></li>
+      <li><a href="#s5">公司与管理员</a></li>
+      <li><a href="#s6">认证</a></li>
+      <li><a href="#s7">组织信息对接</a></li>
+      <li><a href="#s8">授权模型</a></li>
+      <li><a href="#s9">权限矩阵</a></li>
+      <li><a href="#s10">隔离与 fail-closed</a></li>
+      <li><a href="#s11">审计</a></li>
+      <li><a href="#s12">数据表</a></li>
+      <li><a href="#s13">API 与页面</a></li>
+      <li><a href="#s14">演进</a></li>
+      <li><a href="#s15">风险与待定</a></li>
+      <li><a href="#s16">补充能力（本次补全）</a></li>
+    </ol>
+  </nav>
+
+  <section id="s1">
+    <h2><span class="num">1</span>目标与边界</h2>
+    <div class="stack-text prose">
+      <p><b>目标</b>：把「公司」作为唯一租户，给出公司内完整的身份与权限体系：公司怎么建、超级管理员与管理员怎么设、人怎么登录（账号密码、手机验证码、飞书/钉钉/企业微信，以及企业自己的 OIDC SSO）、组织架构怎么自动或手工维护、每个资源谁能看谁能改，以及租户之间怎么隔离。</p>
+      <p><b>三条硬边界</b>：</p>
+      <ul>
+        <li><b>一人一公司</b>：一个用户属于且只属于一个公司；不做跨公司成员、不做跨租户共享。</li>
+        <li><b>没有平台超管</b>：本系统内最高是公司的超级管理员（OWNER，即老板），不是平台超管；平台级系统管理员是另一套系统，不在本文设计。</li>
+        <li><b>公司即隔离边界</b>：所有数据、配置、密钥、令牌、文件、任务都按公司隔离；跨公司一律拒绝。</li>
+      </ul>
+    </div>
+  </section>
+
+  <section id="s2">
+    <h2><span class="num">2</span>功能说明与验证</h2>
+    <div class="stack-text prose">
+      <p>这一节从使用者的角度说明多租户最终是什么样子，以及照着就能做的验证步骤；机制细节见后面各节。</p>
+    </div>
+
+    <h3>2.1 功能是什么样</h3>
+    <div class="stack-text prose">
+      <p><b>注册与登录。</b>未登录只能看到登录页：注册公司、密码登录（组织 + 账号 + 密码）、手机验证码，以及公司配好的 SSO 按钮。注册时填公司名称和英文名，英文名同时是公司标识和管理员用户名，管理员密码只展示一次。登录必须带公司，账号只在公司内唯一；公司关掉的方式不出现，全部关闭时提示联系管理员。</p>
+      <p><b>强制 SSO 与强制 MFA。</b>打开强制 SSO 后，密码和验证码入口隐藏，只剩 SSO；开启前必须至少有一个配置完整的 SSO 渠道。打开强制 MFA 后，没绑定过的账号登录完第一因子会先进入绑定向导（密钥或二维码 → 验证码 → 恢复码），绑定完成才能进入系统。</p>
+      <p><b>公司内部。</b>顶栏显示公司名和 Logo。管理员在「用户」页管成员、角色（管理员 / 成员）、停用与离职交接；只有当前所有者能转让所有权，新所有者必须是在用成员，转让后双方都是管理员。管理员在「组织架构」页维护部门树、成员分布、主部门、职位和直属上级。</p>
+      <p><b>组织同步。</b>接入飞书 / 钉钉 / 企业微信并打开自动同步后，组织架构以通讯录为准：页面变只读，服务端同时拒绝写入；通讯录里新出现的人进入「待处理成员」，由管理员激活成账号；匹配不上的情况进入「同步冲突」，可以忽略或绑定到已有账号。关掉同步回到手工模式，页面恢复可编辑。每次同步留一条记录（新增 / 更新 / 停用，失败时带原因）。</p>
+      <p><b>隔离。</b>公司来自登录会话，后台任务显式带着公司运行；没有公司上下文时存储层直接拒绝（fail-closed）。拿另一家公司的资源 id 访问，结果统一是「不存在」，不返回内容，也不透露是否存在。</p>
+      <p><b>审计。</b>登录设置变更、角色变更、所有权转让、MFA 开关、渠道消息导出等动作都写审计，审计页可按人、动作和时间查。</p>
+    </div>
+
+    <h3>2.2 怎么验证</h3>
+    <div class="stack-text prose">
+      <p>下面按「两家公司」做，接口用登录后的 Cookie 直接请求本机实例（默认 <code>localhost:18080</code>）。</p>
+    </div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>场景</th><th>操作</th><th>预期</th></tr></thead>
+      <tbody>
+        <tr><td>公司隔离</td><td>准备 A、B 两家公司，各留一个成员；用 A 登录建一个项目并记下 id，换 B 登录后请求 <code>GET /api/v1/projects/&lt;A 的项目 id&gt;</code></td><td>B 的项目列表里没有它；接口 404，响应里没有 A 的任何内容</td></tr>
+        <tr><td>无会话</td><td>不带 Cookie 请求 <code>GET /api/v1/projects</code></td><td>401</td></tr>
+        <tr><td>角色边界</td><td>普通成员请求 <code>GET /api/v1/users</code>、<code>GET /api/v1/org</code>、<code>PUT /api/v1/settings</code>，再用管理员重复</td><td>普通成员 403；管理员 200</td></tr>
+        <tr><td>所有权与管理员</td><td>非所有者的管理员通过 <code>PUT /api/v1/org/members/{id}</code> 改另一个管理员的角色，或给成员加 ADMIN</td><td>409，提示只有所有者可以；当前所有者操作成功</td></tr>
+        <tr><td>登录方式</td><td>系统设置里依次关掉密码、手机、SSO；再打开强制 SSO</td><td>登录页对应入口消失，全关时提示联系管理员；强制 SSO 下密码登录被拒，只剩 SSO</td></tr>
+        <tr><td>强制 MFA</td><td>打开强制 MFA，用一个没绑定过的账号登录</td><td>登录后只看到绑定向导，完成前业务接口被挡</td></tr>
+        <tr><td>组织同步</td><td>组织架构 → 办公软件：选套件并打开自动同步，保存后请求 <code>POST /api/v1/org/departments</code></td><td>页面只读；接口 409；点「同步」后出现同步记录，新人进「待处理」</td></tr>
+        <tr><td>回到手工</td><td>把套件清空后保存</td><td>编辑按钮恢复，新建部门成功</td></tr>
+        <tr><td>审计</td><td>做一次角色变更、打开强制 MFA、导出一段渠道消息</td><td>审计页出现 <code>login.update</code>、<code>mfa.enable</code> 和导出记录</td></tr>
+        <tr><td>设备下线</td><td>两台设备分别登录，在 A 上 <code>GET /api/v1/account/sessions</code>，再 <code>POST /api/v1/account/sessions/revoke-others</code></td><td>列表里当前设备被标出；B 的下一个请求 401，A 不受影响</td></tr>
+        <tr><td>审计导出</td><td>管理员 <code>GET /api/v1/audit/export?format=json</code>，再用普通成员重复</td><td>都 200 并下载文件；管理员拿到公司事件，成员只有自己的登录记录</td></tr>
+        <tr><td>个人令牌</td><td>账号页签发一个令牌，再 <code>DELETE /api/v1/account/tokens/{id}</code> 吊销</td><td>明文只在签发响应出现一次、列表只显示前缀；吊销写入审计 <code>token.revoke</code></td></tr>
+      </tbody>
+    </table></div>
+    <div class="stack-text prose">
+      <p><b>自动化回归。</b><code>mvn -pl superagent-storage test -Dtest=TenantScopeGuardTest</code> 检查每张业务表都有 <code>company_id</code>、且对应的 store 读 <code>TenantContext</code>；<code>mvn -T 1C test</code> 跑全量，含组织同步、SSO、MFA 与登录设置的用例。</p>
+    </div>
+  </section>
+
+  <section id="s3">
+    <h2><span class="num">3</span>现状与实施进度</h2>
+    <div class="stack-text prose">
+      <p>按当前代码核对，对照 <code>superagent-*</code> 实现。状态只说明本文设计的能力在代码里的完成度，不代表产品优先级。</p>
+      <p><span class="st st-done">已实现</span> 与设计一致，或有等价实现；<span class="st st-part">部分</span> 主链路可用但规则、页面或边界还缺；<span class="st st-todo">未做</span> 没有对应代码。</p>
+    </div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>能力</th><th>状态</th><th>代码现状 / 差距</th></tr></thead>
+      <tbody>
+        <tr class="grp"><td colspan="3">租户与公司</td></tr>
+        <tr><td>公司作为唯一租户，业务表带 <code>company_id</code>，跨公司一律拒绝</td><td><span class="st st-done">已实现</span></td><td><code>Company</code> / <code>TenantContext.require()</code> / <code>TenantPaths</code>；隔离用例已覆盖</td></tr>
+        <tr><td>公司级配额（最大人数、并发任务、月 token）</td><td><span class="st st-done">已实现</span></td><td><code>QuotaService</code> 在对话/任务入口拦截；公司基本信息页只读展示配额与当前用量（<code>CompanyStatusService</code>）</td></tr>
+        <tr><td>自助注册组织（可关）、内置 <code>superagent</code> 公司</td><td><span class="st st-done">已实现</span></td><td><code>OrganizationService</code>（<code>superagent.registration.enabled</code>）</td></tr>
+        <tr><td>OWNER 作为公司属性（<code>company.owner_user_id</code>）</td><td><span class="st st-done">已实现</span></td><td><code>Company.ownerUserId</code> + 启动回填；OWNER 自动拥有 <code>ROLE_OWNER</code> 与管理员权限</td></tr>
+        <tr><td>只有 OWNER 能授予/撤销管理员</td><td><span class="st st-done">已实现</span></td><td><code>UserService.requireCanManage</code> / <code>OrgService.updateMember</code> 按操作人校验；管理员不能改其他管理员或 OWNER</td></tr>
+        <tr><td>最后管理员保护</td><td><span class="st st-done">已实现</span></td><td><code>OrgService</code> / <code>UserService</code> 的 <code>requireAnAdminLeft</code></td></tr>
+        <tr><td>所有权转让（二次确认，原 OWNER 降 ADMIN）</td><td><span class="st st-done">已实现</span></td><td><code>OwnershipService</code> + <code>GET/PUT /org/owner</code>；设置页二次确认，原 OWNER 保持管理员</td></tr>
+        <tr><td>公司基本信息页（名称 / Logo / 公网地址）</td><td><span class="st st-done">已实现</span></td><td>名称、Logo、公网地址、所有者展示与转让、公司状态与配额只读卡</td></tr>
+        <tr><td>停用公司禁止登录、数据保留</td><td><span class="st st-done">已实现</span></td><td>登录只查启用公司；生命周期管理归平台系统</td></tr>
+        <tr class="grp"><td colspan="3">身份与角色</td></tr>
+        <tr><td>用户模型（用户名公司内唯一、手机号全局唯一、<code>left_at</code>）</td><td><span class="st st-done">已实现</span></td><td><code>UserStore</code>；离职停用写入 <code>left_at</code></td></tr>
+        <tr><td><code>user_identity</code> 多渠道身份、手工绑定/解绑</td><td><span class="st st-done">已实现</span></td><td>用户页接口与 <code>UserIdentityService</code>；SSO 登录按 provider + 外部 id 匹配（企微 userid / 飞书 open_id / 钉钉 userid / OIDC sub），目录激活时自动绑定</td></tr>
+        <tr><td>三档角色（OWNER / ADMIN / MEMBER）</td><td><span class="st st-part">部分</span></td><td>OWNER 作为公司属性实现；成员角色仍只有 <code>ADMIN</code> / <code>USER</code> 两档，命名与文档不同</td></tr>
+        <tr class="grp"><td colspan="3">认证与 SSO</td></tr>
+        <tr><td>账号密码登录（组织 + 用户名，BCrypt）</td><td><span class="st st-done">已实现</span></td><td><code>AppUserDetailsService</code> + 表单登录</td></tr>
+        <tr><td>手机验证码登录</td><td><span class="st st-done">已实现</span></td><td><code>PhoneLoginController</code> / <code>PhoneLoginService</code></td></tr>
+        <tr><td>微信 / 企微 / 飞书 / 钉钉登录</td><td><span class="st st-part">部分</span></td><td>企业微信、飞书 / Lark、钉钉的网页授权登录已实现（<code>SsoController</code> + <code>WeComSsoClient</code> / <code>FeishuSsoClient</code> / <code>DingTalkSsoClient</code>），分别按企微 UserId、飞书 open_id、钉钉 userid 匹配；个人微信登录未做</td></tr>
+        <tr><td>登录页按公司返回全部可用方式</td><td><span class="st st-done">已实现</span></td><td><code>/auth/login-options</code> + <code>/auth/sso/providers</code>；登录页按输入的组织展示 SSO 按钮</td></tr>
+        <tr><td>强制 SSO（关闭后密码与验证码一律拒绝）</td><td><span class="st st-done">已实现</span></td><td><code>login.sso.forced</code>：<code>LoginPolicy</code> 报告密码/验证码关闭，两条登录路径直接拒绝；启用前校验至少配置一种 SSO（企微/飞书/钉钉/OIDC），登录页只显示 SSO 并内置组织输入</td></tr>
+        <tr><td><code>sso_provider</code> 表与服务商配置</td><td><span class="st st-part">部分</span></td><td>未建独立表：服务商配置复用公司级集成设置（企业微信应用凭据 + 新增 OIDC 集成项），管理端在「集成」页配置；没有独立的 SSO 配置页</td></tr>
+        <tr><td>自有 OIDC（Code + PKCE）、动态 <code>ClientRegistrationRepository</code></td><td><span class="st st-part">部分</span></td><td>自建多租户 Authorization Code 流程（<code>OidcSsoClient</code>，发现文档缓存、state 防重放）；<b>PKCE 未做</b>（按机密客户端用 client_secret 换码），未接 Spring <code>oauth2Login</code></td></tr>
+        <tr><td>SSO 回调地址</td><td><span class="st st-done">已实现</span></td><td>只用系统设置里的公网访问地址拼 <code>redirect_uri</code>（不取请求头，防伪造）；未设置时拒绝启动并提示管理员</td></tr>
+        <tr><td>SSO 回调按 <code>user_identity</code> 匹配、未绑定拒绝登录</td><td><span class="st st-done">已实现</span></td><td><code>SsoService.callback</code>：按 provider + 外部 id 查绑定，未绑定抛 <code>IdentityNotLinkedException</code> 并回登录页提示；不自动建号、不按手机号/邮箱匹配</td></tr>
+        <tr><td>会话 Cookie HttpOnly + SameSite</td><td><span class="st st-done">已实现</span></td><td><code>application.yml</code>（<code>http-only</code>、<code>same-site=lax</code>）</td></tr>
+        <tr><td>会话表、设备列表、强制下线、停用/改密/离职吊销、SSO 单点登出</td><td><span class="st st-part">部分</span></td><td><code>SessionRegistry</code> + <code>SessionDirectory</code>：设备列表、单台/全部下线，改密与离职吊销；仍是单进程内存会话，SSO 单点登出未做</td></tr>
+        <tr><td>首次登录改密、管理员重置密码</td><td><span class="st st-done">已实现</span></td><td><code>mustChangePassword</code> / <code>PasswordChangeFilter</code></td></tr>
+        <tr><td>密码策略（长度 / 复杂度）、登录失败限流与锁定</td><td><span class="st st-part">部分</span></td><td><code>LoginAttempts</code>：15 分钟内失败 5 次锁 15 分钟；密码仍只校验长度（≥8），无复杂度要求；短信验证码沿用原有次数与锁定限制</td></tr>
+        <tr><td>MFA</td><td><span class="st st-done">已实现</span></td><td>TOTP 两步验证：账号页用身份验证器绑定、一次性恢复码；密码 / 手机验证码 / SSO 通过后统一要求第二因子（<code>MfaLoginController</code>，5 分钟内有效）。失败按公司 + 人服务端累计（10 分钟内 5 次锁 10 分钟，重开登录不清零），确认与关闭同样受限；记录已接受的 TOTP 步长，拒绝重放。secret 用 <code>SecretCipher</code> 加密、恢复码只存哈希。可按人自助开启，也可在公司登录配置里要求所有人开启（未绑定者在下次登录时先完成绑定，不会被锁在外面）；没有短信/推送因子；限次保存在进程内存（与当前会话一致，多实例需共享存储）</td></tr>
+        <tr><td>令牌范围、过期与吊销</td><td><span class="st st-done">已实现</span></td><td><code>api_token</code>：个人访问令牌（范围、过期、哈希、最后使用、吊销、离职自动吊销），账号页可签发与吊销；Worker 与自动化仍用各自的哈希令牌</td></tr>
+        <tr class="grp"><td colspan="3">组织架构</td></tr>
+        <tr><td>部门树、一人多部门、主部门、职务、负责人</td><td><span class="st st-done">已实现</span></td><td><code>org_department</code> / <code>org_member</code></td></tr>
+        <tr><td>AUTO / MANUAL、AUTO 只读、立即同步</td><td><span class="st st-done">已实现</span></td><td><code>OrgService</code> / <code>OrgSuiteService</code></td></tr>
+        <tr><td>定时全量同步</td><td><span class="st st-done">已实现</span></td><td>每小时整点（<code>OrgSyncScheduler</code>；本文原写每天一次）</td></tr>
+        <tr><td>飞书 / 钉钉 / 企微目录客户端</td><td><span class="st st-done">已实现</span></td><td><code>superagent-event/orgsync</code></td></tr>
+        <tr><td>外部 id、手机号匹配</td><td><span class="st st-done">已实现</span></td><td><code>OrgSyncService</code></td></tr>
+        <tr><td>邮箱匹配</td><td><span class="st st-done">已实现</span></td><td><code>Person.email</code> + <code>User.email</code>：外部 id → 手机号 → 邮箱的顺序匹配</td></tr>
+        <tr><td>待处理名单与单个/全部激活</td><td><span class="st st-done">已实现</span></td><td><code>OrgPendingService</code> + 组织页「待处理」标签</td></tr>
+        <tr><td>冲突检测与冲突列表</td><td><span class="st st-done">已实现</span></td><td><code>org_sync_conflict</code>：同名、手机号不一致、上级缺失、部门缺失；组织页「冲突」标签可绑定账号或忽略</td></tr>
+        <tr><td>Webhook 增量同步</td><td><span class="st st-done">已实现</span></td><td><code>/api/v1/org-sync/callback/&lt;provider&gt;/&lt;company&gt;</code>：飞书 token、企微/钉钉签名校验，事件 id 幂等，一分钟防抖触发同步</td></tr>
+        <tr><td>失败退避、重试与告警</td><td><span class="st st-done">已实现</span></td><td>失败后 1/5 分钟各重试一次，再失败交回每小时全量；组织页显示失败原因、下次重试与「自动重试已暂停」；告警仍是页面提示，没有外发通知</td></tr>
+        <tr><td>离职停用</td><td><span class="st st-done">已实现</span></td><td>同步停用并发布 <code>EmployeeLeft</code>：名下工作交给直属上级（无上级交公司所有者），会话与令牌吊销，写入交接记录</td></tr>
+        <tr><td>切换 AUTO / MANUAL 的覆盖提示</td><td><span class="st st-done">已实现</span></td><td>切换时二次确认，说明只读化与覆盖范围</td></tr>
+        <tr><td>部门可见性、外部协作者（guest）</td><td><span class="st st-part">部分</span></td><td>项目可指定可见部门（只读可达）；<code>GUEST</code> 角色只能访问受邀项目及其文件/任务；文件与需求尚未按部门限定</td></tr>
+        <tr class="grp"><td colspan="3">权限、隔离与审计</td></tr>
+        <tr><td>入口按路径拦截管理员端点</td><td><span class="st st-done">已实现</span></td><td><code>SecurityConfig</code></td></tr>
+        <tr><td>资源级归属判断（Agent / 项目 / 文件 / 任务）</td><td><span class="st st-done">已实现</span></td><td>各自服务内判断所有者与成员</td></tr>
+        <tr><td>服务层逐用例权限检查</td><td><span class="st st-part">部分</span></td><td>入口拦截 + 资源判断已有；没有统一的用例级检查层</td></tr>
+        <tr><td>存储 / 后台线程 / 文件路径隔离与隔离测试</td><td><span class="st st-done">已实现</span></td><td><code>TenantContext.run</code>、<code>TenantPaths</code>、隔离用例</td></tr>
+        <tr><td>统一 <code>audit_event</code> 表、查询页、成员只看自己登录</td><td><span class="st st-done">已实现</span></td><td><code>AuditService</code> / <code>AuditController</code>；旧日志表已并掉</td></tr>
+        <tr><td>登录、设置变更、登录配置变更入审计</td><td><span class="st st-done">已实现</span></td><td>密码 / 验证码登录成功与失败均记录</td></tr>
+        <tr><td>角色、用户、组织同步、令牌、管理员操作入审计</td><td><span class="st st-done">已实现</span></td><td>角色变更、用户创建/停用/启用/删除/重置密码、所有权转让、组织同步、Worker 与自动化令牌、模型 Key（只记掩码）、连接器、技能/工作类型均已接入 <code>AuditRecorder</code></td></tr>
+        <tr><td>审计保留期、导出、防篡改</td><td><span class="st st-part">部分</span></td><td>接口只追加、无更新/删除；CSV/JSON 导出；<code>audit.retentionDays</code> 按天清理。行级防篡改（哈希链/签名）未做</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+
+  <section id="s4">
+    <h2><span class="num">4</span>租户模型</h2>
+    <div class="stack-text prose">
+      <p><b>公司是唯一租户</b>。用户、会话、令牌、组织、项目、任务、文件、记忆、用量全部挂在公司下。</p>
+    </div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>对象</th><th>规则</th></tr></thead>
+      <tbody>
+        <tr><td><b>公司</b></td><td>自助注册（可关）或由已有管理员创建；有启用/停用；停用后不能登录，数据保留；<code>owner_user_id</code> 记录唯一的超级管理员</td></tr>
+        <tr><td><b>用户</b></td><td>一人一公司；用户 id 是身份；用户名在公司内唯一、手机号全局唯一；<code>enabled</code> 控制能否登录；<code>left_at</code> 标记离职（与管理员误操作禁用区分）</td></tr>
+        <tr><td><b>角色</b></td><td>公司级单一角色 <code>OWNER</code> / <code>ADMIN</code> / <code>MEMBER</code>，存在用户上；超级管理员通过 <code>company.owner_user_id</code> 保证唯一，不另建成员表</td></tr>
+        <tr><td><b>外部身份</b></td><td><code>user_identity</code>：一个用户可绑多个渠道身份（飞书 open_id、钉钉 userid、企微 userid、OIDC sub），每个渠道一条；一个外部身份只属于一个人</td></tr>
+        <tr><td><b>配额</b></td><td>公司级：最大用户数、并发任务、月 token；由平台配置，公司内只读（谁能改见风险与待定）</td></tr>
+        <tr><td><b>内置公司</b></td><td>superagent 公司保留；它和其他公司走同一套规则，没有额外特权通道</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+
+  <section id="s5">
+    <h2><span class="num">5</span>公司与管理员</h2>
+    <div class="stack-text prose">
+      <p>公司内三种角色，自上而下：</p>
+    </div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>角色</th><th>能做</th><th>不能做</th></tr></thead>
+      <tbody>
+        <tr><td><b>超级管理员（OWNER）</b></td><td>老板，独一档：管理员的全部能力；授予/撤销管理员；转让所有权；停用/删除公司（若开放）；吊销全员会话</td><td>不自动拥有项目、文件、Agent 等内容权限</td></tr>
+        <tr><td><b>管理员（ADMIN）</b></td><td>用户与组织、模型与 Key、连接器、系统设置、公司级技能/工作类型、审计查看；邀请普通成员</td><td>不能授予或撤销管理员；不能停用、改密、降级 OWNER 和其他管理员</td></tr>
+        <tr><td><b>成员（MEMBER）</b></td><td>使用公司功能；自己名下的 Agent、任务、文件、记忆、授权；看自己的登录记录</td><td>不能管理公司级设置</td></tr>
+      </tbody>
+    </table></div>
+    <div class="stack-text prose">
+      <p><b>OWNER 是公司属性</b>：存在 <code>company.owner_user_id</code>，一家公司有且只有一个。在「公司基本信息」页面展示，并由 OWNER 在该页面发起转让。</p>
+      <p><b>转让</b>：OWNER 选择一名成员 → 二次确认 → 对方成为 OWNER，原 OWNER 降为 ADMIN。转让是 OWNER 唯一的变更方式；OWNER 不能被停用、删除或直接降级，只能先转让。</p>
+      <p><b>授予</b>：注册公司的人成为 OWNER。只有 OWNER 能授予/撤销管理员，避免管理员自我繁殖、最后管理员保护形同虚设。管理员可以邀请/移除普通成员。<b>最后管理员保护</b>：降级公司最后一名管理员时拦截。</p>
+      <p><b>离职</b>：停用账号（<code>enabled=false</code> + <code>left_at</code>）并吊销会话与令牌；名下资产转交给管理员指定的人（沿用 <code>EmployeeLeft</code> 事件与交接记录）。</p>
+      <p><b>平台管理</b>：不在这里。平台运维通过另一套系统管理公司生命周期与配额；本系统只暴露只读的配额与状态。</p>
+    </div>
+  </section>
+
+  <section id="s6">
+    <h2><span class="num">6</span>认证</h2>
+    <div class="stack-text prose">
+      <p>登录方式存在多条路径：账号密码、手机验证码、微信，以及 SSO。SSO 做成<b>可配置的多渠道</b>，一家公司可以同时启用多个服务商。</p>
+    </div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>方式</th><th>流程</th></tr></thead>
+      <tbody>
+        <tr><td><b>账号密码</b></td><td>组织 + 用户名 + 密码；BCrypt 校验；登录成功建会话；失败统一提示，不区分组织/用户/密码</td></tr>
+        <tr><td><b>手机验证码</b></td><td>手机号 + 短信验证码；已实现</td></tr>
+        <tr><td><b>飞书 / 钉钉 / 企业微信 SSO</b></td><td>OAuth 授权 → 拿 open_id / unionid / userid → 按外部身份找到公司用户 → 建会话</td></tr>
+        <tr><td><b>自有 SSO（OIDC）</b></td><td>标准 Authorization Code + PKCE；按 issuer + client_id/secret 配置；用 sub 作为外部身份</td></tr>
+        <tr><td><b>会话</b></td><td>Cookie HttpOnly + SameSite；停用/改密/离职即吊销</td></tr>
+        <tr><td><b>令牌</b></td><td>MCP、自动化、Worker、模型网关各一种；绑定公司 + 用户/Agent + 范围 + 过期；哈希存储；可吊销</td></tr>
+      </tbody>
+    </table></div>
+    <div class="stack-text prose">
+      <p><b>服务商配置</b>：原设计是独立表 <code>sso_provider</code>，不塞进连接器——连接器是 Agent/任务运行时的外部工具，要用户授权；SSO 是登录前的身份，没有用户授权这一环节。现状未建该表：服务商配置复用公司级集成设置（飞书 / 钉钉 / 企业微信应用凭据 + OIDC 集成项），在「集成」页配置，没有独立的 SSO 配置页（见第 3 节）。飞书/钉钉/企微<b>复用已有的消息应用</b>，只配置一次，同一套应用凭据同时供消息与登录使用。</p>
+      <p><b>登录页</b>：<code>/api/v1/auth/login-options</code> 返回本公司启用的全部登录方式，前端按返回渲染入口，不写死；未启用的方式不显示。</p>
+      <p><b>强制 SSO 开关</b>：公司级 <code>passwordLoginEnabled</code>。关闭后登录页只显示 SSO 入口，账号密码与手机验证码登录一律拒绝。</p>
+      <p><b>身份绑定</b>：SSO 回调拿到外部身份后按 <code>user_identity</code> 查找；没有绑定则<b>拒绝登录并提示联系管理员</b>，不做按手机号/邮箱自动匹配，也不自动建号。一个用户可同时绑多个渠道，任一渠道登录都落到同一个平台账号。</p>
+      <p><b>动态注册</b>：多公司、多服务商无法用 Spring 静态的 <code>oauth2Login</code>；实现自定义 <code>ClientRegistrationRepository</code>，注册 id 形如 <code>type:companyId:providerId</code>，回调路径带公司，state / PKCE / id_token 验签仍由 Spring 负责。</p>
+      <p><b>密码策略</b>：长度由平台固定（<code>AccountService.MIN_PASSWORD</code>），复杂度策略属于 P4、尚未按公司可配；管理员可重置；别人设的初始密码首次登录必须改（<code>PasswordChangeFilter</code>，未改前业务接口返回 403）。MFA 已实现（TOTP + 恢复码，可强制），不再是后续项。</p>
+    </div>
+  </section>
+
+  <section id="s7">
+    <h2><span class="num">7</span>组织信息对接</h2>
+    <div class="stack-text prose">
+      <p>组织架构默认由外部同步，通过公司级开关切换自动或手工：</p>
+    </div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>项</th><th>设计</th></tr></thead>
+      <tbody>
+        <tr><td><b>同步模式</b></td><td><code>org_sync_mode = AUTO | MANUAL</code>，默认 AUTO。AUTO 需要至少一个可拉通讯录的来源（飞书/钉钉/企微）；没有来源时开关置灰并按 MANUAL 运行</td></tr>
+        <tr><td><b>同步方式</b></td><td>一期只做定时全量（默认每天一次）；Webhook 增量（成员加入、离开、调部门、改上级）后续；失败退避并记录</td></tr>
+        <tr><td><b>匹配</b></td><td>优先外部 id（open_id / userid），其次手机号，其次邮箱；匹配不到的人进入「待处理」列表，<b>不自动建号</b></td></tr>
+        <tr><td><b>激活</b></td><td>管理员在页面批量激活待处理的人：建立 <code>enabled</code> 用户、绑定外部身份、只能 SSO 登录。这是把名单变成账号的唯一入口</td></tr>
+        <tr><td><b>冲突</b></td><td>同名不同手机号、部门对不上、上级不在公司；记入冲突列表，由管理员确认，不自动覆盖</td></tr>
+        <tr><td><b>离职</b></td><td>外部标记离职 → 平台停用（<code>enabled=false</code> + <code>left_at</code>）、吊销会话与令牌；名下 Agent/任务/文件按规则转交</td></tr>
+        <tr><td><b>部门树</b></td><td>按外部部门 id 建树；部门有名称、父部门、排序、负责人；成员有主部门、兼职部门与职务</td></tr>
+        <tr><td><b>一人多部门</b></td><td>支持：一个用户可属多个部门，其中一个为主部门；可见性与通知以主部门为准</td></tr>
+        <tr><td><b>权威来源</b></td><td>公司设置里选一个渠道作为组织与在职状态的权威；其他渠道只做登录与身份补充</td></tr>
+      </tbody>
+    </table></div>
+    <div class="stack-text prose">
+      <p><b>OIDC 不作为组织来源</b>：自有 SSO 通常只有身份、没有标准通讯录接口，组织信息要靠 SCIM（后续）或手工维护。接入自己的 SSO 不等于能同步部门，这一点在配置页要写明。</p>
+      <p><b>手工模式</b>：组织架构页面可编辑部门树、把成员移入部门、设直接上级。<b>AUTO 模式</b>下组织页面只读，提供「立即同步」、最后同步时间与冲突列表。AUTO ↔ MANUAL 切换保留现有数据；切回 AUTO 后，下次同步会覆盖组织字段，切换时明确提示。</p>
+      <p><b>用途</b>：通讯录与用户页、上下级关系（分拣与通知用）、离职交接。部门可见性（项目/文件/需求限定到部门）列为后续可选项，默认不开启。</p>
+    </div>
+  </section>
+
+  <section id="s8">
+    <h2><span class="num">8</span>授权模型</h2>
+    <div class="stack-text prose">
+      <p>两层：<b>公司级角色</b>（所有者/管理员/成员）× <b>资源级角色</b>（项目所有者/成员、Agent 所有者/协作者、文件可见性等）。检查分两处，缺一不可：</p>
+    </div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>层</th><th>职责</th></tr></thead>
+      <tbody>
+        <tr><td><b>入口</b></td><td><code>SecurityConfig</code> 只做粗粒度：登录、认证、管理员端点（<code>/users</code>、<code>/admin</code>、<code>/providers</code>、<code>/connectors</code>、<code>/settings</code>）</td></tr>
+        <tr><td><b>服务层</b></td><td>每个用例在服务里检查「这个人对这个资源能不能做这个动作」；不依赖控制器路径，内部调用也走同一套</td></tr>
+        <tr><td><b>租户</b></td><td>所有查询带 <code>company_id</code>；拿不到公司就拒绝；跨公司 id 一律当作不存在</td></tr>
+      </tbody>
+    </table></div>
+    <div class="stack-text prose">
+      <p><b>公司级角色的判定</b>：<code>isOwner = company.owner_user_id == userId</code>；<code>isAdmin = isOwner || roles.contains("ADMIN")</code>。既有的 <code>User.isAdmin()</code> 判断统一按此口径覆盖 OWNER，避免各处漏判。</p>
+      <p><b>资源级角色沿用现有语义</b>：项目所有者/成员（<code>ProjectAccess</code>）、Agent 所有者/协作者（<code>AgentMember</code>）、文件的可见范围、任务的发起人/Agent 成员。公司管理员不是自动拥有所有资源的内容权限——管理设置不等于能读写别人的文件，避免越权（需要显式支持的管理动作再逐项放开）。</p>
+      <p><b>部门范围（初步规划）</b>：部门作为可选的可⻅范围绑定（项目、文件、需求可设「部门内可见」）；不开启时部门只用于展示与上下级关系。外部协作者（非公司成员）作为后续的 guest 概念，只能进被邀请的项目，没有公司级角色。</p>
+    </div>
+  </section>
+
+  <section id="s9">
+    <h2><span class="num">9</span>权限矩阵</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>资源</th><th>成员</th><th>管理员</th><th>超级管理员</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td>公司基本信息 / 公司设置</td><td>看</td><td>改</td><td>改</td><td>OWNER 在公司基本信息页展示并可转让</td></tr>
+        <tr><td>配额（人数/并发/月 token）</td><td>看</td><td>看</td><td>看</td><td>配额由平台配置，公司内只读</td></tr>
+        <tr><td>用户与组织</td><td>看自己</td><td>管成员</td><td>管</td><td>邀请、停用、重置密码、组织同步；不能动 OWNER / 其他管理员</td></tr>
+        <tr><td>管理员授予</td><td>—</td><td>—</td><td>授予/撤销</td><td>只有 OWNER 能授予管理员</td></tr>
+        <tr><td>所有权转让</td><td>—</td><td>—</td><td>发起</td><td>二次确认；原 OWNER 降为 ADMIN</td></tr>
+        <tr><td>模型与 Key / 连接器</td><td>用自己的授权</td><td>管</td><td>管</td><td>Key 加密、只显掩码</td></tr>
+        <tr><td>项目</td><td>自己参与的</td><td>自己参与的</td><td>自己参与的</td><td>管理设置不等于看别人项目</td></tr>
+        <tr><td>Agent</td><td>自己的 / 协作的</td><td>自己的 / 协作的</td><td>自己的 / 协作的</td><td>管理员不自动拥有</td></tr>
+        <tr><td>任务 / 文件 / 记忆</td><td>发起人或成员</td><td>同成员</td><td>同成员</td><td>按资源归属</td></tr>
+        <tr><td>技能 / 工作类型</td><td>个人或公司内可见</td><td>管公司级</td><td>管公司级</td><td></td></tr>
+        <tr><td>审计日志</td><td>看自己的</td><td>看公司</td><td>看公司</td><td></td></tr>
+      </tbody>
+    </table></div>
+  </section>
+
+  <section id="s10">
+    <h2><span class="num">10</span>隔离与 fail-closed</h2>
+    <div class="stack-text prose">
+      <p>租户隔离是这套体系的地基，按现有约定保持并补齐：</p>
+      <ul>
+        <li><b>存储层</b>：每张业务表带 <code>company_id</code>；所有查询用 <code>TenantContext.require()</code> 过滤；没有公司就抛错，不返回空。</li>
+        <li><b>后台线程</b>：所有异步/定时任务在 <code>TenantContext.run(companyId, …)</code> 里执行。</li>
+        <li><b>文件与路径</b>：每公司独立目录（<code>TenantPaths</code>）；跨公司路径不可达。</li>
+        <li><b>令牌</b>：MCP/自动化/Worker/网关令牌都绑定公司与范围；解析不到公司就拒绝。</li>
+        <li><b>登录</b>：登录带组织，组织与用户不匹配统一报错；停用公司禁止登录。</li>
+        <li><b>测试</b>：隔离用例覆盖「用 A 公司的 id 查 B 公司的数据」「跨公司令牌」「跨公司文件路径」。</li>
+      </ul>
+    </div>
+  </section>
+
+  <section id="s11">
+    <h2><span class="num">11</span>审计</h2>
+    <div class="stack-text prose">
+      <p>安全相关动作统一写入 <code>audit_event</code>，按公司隔离。旧的 <code>settings_change_log</code>、<code>login_config_log</code> 直接废弃，不迁移历史数据，相关页面改为查审计。</p>
+    </div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>字段</th><th>内容</th></tr></thead>
+      <tbody>
+        <tr><td><b>主体</b></td><td><code>company_id</code>、操作人（用户 / SYSTEM / TOKEN）、操作人名快照</td></tr>
+        <tr><td><b>动作</b></td><td><code>action</code>（如 login.success、role.change、owner.transfer、org.sync、token.revoke、settings.change）、目标类型与 id、目标名快照</td></tr>
+        <tr><td><b>结果</b></td><td><code>SUCCESS / FAILURE</code>、IP、User-Agent、细节 JSON、时间</td></tr>
+      </tbody>
+    </table></div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>事件</th><th>记录</th></tr></thead>
+      <tbody>
+        <tr><td>登录 / 登出 / 失败</td><td>公司、用户、方式（密码/验证码/SSO 渠道）、IP、结果</td></tr>
+        <tr><td>SSO 绑定 / 解绑</td><td>用户、渠道、外部身份</td></tr>
+        <tr><td>角色变更 / 所有权转让</td><td>谁把谁设成什么、时间</td></tr>
+        <tr><td>用户创建 / 停用 / 启用 / 删除 / 重置密码</td><td>动作人、原因</td></tr>
+        <tr><td>组织同步</td><td>来源、模式、新增/更新/停用人数、冲突数</td></tr>
+        <tr><td>令牌签发 / 吊销</td><td>类型、范围、过期、签发人</td></tr>
+        <tr><td>管理员操作</td><td>模型 Key 变更（只记掩码后四位）、连接器变更、设置变更、公司级技能/工作类型变更、配额变更</td></tr>
+      </tbody>
+    </table></div>
+    <div class="stack-text prose">
+      <p><b>写入</b>：<code>AuditService.record(...)</code> 同步写；审计写失败只记错误日志，不阻断业务。<b>查询</b>：OWNER / ADMIN 看全公司，MEMBER 只看自己的登录记录，按动作、时间、人筛选。<b>保留</b>：接口只追加（没有更新/删除入口）；公司可设 <code>audit.retentionDays</code>，每天凌晨按此清理更早的事件（0 = 永久保留）；管理员可按当前筛选导出 CSV/JSON（单次上限 1 万条）。</p>
+    </div>
+  </section>
+
+  <section id="s12">
+    <h2><span class="num">12</span>数据表</h2>
+    <div class="table-wrap"><table class="comps">
+      <thead><tr><th>表</th><th>内容</th><th>关键约束</th></tr></thead>
+      <tbody>
+        <tr><td><code>company</code></td><td>公司、状态、数据密钥、配额、<code>owner_user_id</code></td><td>已有；新增 <code>owner_user_id</code></td></tr>
+        <tr><td><code>user</code></td><td>平台用户：用户名、显示名、密码哈希、启用、手机号、角色、上级、离职时间</td><td>唯一 (company, username)；手机号全局唯一；新增 <code>manager_user_id</code>、<code>left_at</code></td></tr>
+        <tr><td><code>user_identity</code></td><td>渠道身份：provider（feishu/dingtalk/wecom/oidc）、external id、显示名</td><td>唯一 (company, provider, external_id)；已有</td></tr>
+        <tr><td><code>sso_provider</code></td><td>SSO 服务商：类型、显示名、启用、加密配置</td><td>索引 (company)；规划，未建（现状复用公司级集成设置）</td></tr>
+        <tr><td><code>org_department</code></td><td>部门树：provider、外部 id、名称、父部门、排序、负责人</td><td>唯一 (company, provider, external_id)；新增</td></tr>
+        <tr><td><code>org_member</code></td><td>成员与部门：主部门标记、职务</td><td>唯一 (company, user, department)；新增，支持一人多部门</td></tr>
+        <tr><td><code>org_sync_run</code></td><td>同步记录：来源、模式、结果、冲突</td><td>索引 (company, at)；已实现</td></tr>
+        <tr><td><code>org_sync_conflict</code></td><td>同步冲突：类型、外部数据、建议动作、状态、处理人</td><td>唯一 (company, provider, conflict_key, status)；新增</td></tr>
+        <tr><td><code>invitation</code></td><td>邀请：手机号/外部身份、令牌哈希、过期、接受时间、邀请人</td><td>唯一 (token_hash)；索引 (company, created_at)；新增</td></tr>
+        <tr><td><code>audit_event</code></td><td>统一审计事件</td><td>索引 (company, created_at) / (company, action)；已实现</td></tr>
+        <tr><td><code>session</code></td><td>会话：用户、创建、最后活跃、过期、吊销、IP、UA</td><td>规划中，当前为内存会话</td></tr>
+        <tr><td><code>api_token</code></td><td>令牌：类型、范围、公司、用户/Agent、过期、哈希、最后使用、吊销</td><td>唯一 (company, token_hash)；已实现（个人访问令牌，见第 3 节）</td></tr>
+      </tbody>
+    </table></div>
+    <div class="stack-text prose">
+      <p>现有 <code>OrgStore</code> 的「上级 + 团队路径」改为 <code>user.manager_user_id</code> 与 <code>org_member</code> / <code>org_department</code>；<code>user_manager</code> / <code>user_team</code> 废弃，不做兼容。旧 <code>settings_change_log</code> / <code>login_config_log</code> 直接删除，历史数据不迁移。</p>
+    </div>
+  </section>
+
+  <section id="s13">
+    <h2><span class="num">13</span>API 与页面</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>页面 / 接口</th><th>内容</th></tr></thead>
+      <tbody>
+        <tr><td><b>登录页</b></td><td>组织 + 账号密码 / 手机验证码；按公司配置显示 SSO 入口（飞书 / 钉钉 / 企业微信 / 自有 OIDC）；强制 SSO 时只显示 SSO</td></tr>
+        <tr><td><b>注册</b></td><td>自助注册组织（可关）；创建公司与超级管理员</td></tr>
+        <tr><td><b>公司基本信息</b></td><td>公司名、Logo 等基本信息；展示超级管理员，由 OWNER 在此发起转让</td></tr>
+        <tr><td><b>用户与组织</b></td><td>通讯录（人、角色、状态、部门）与组织（部门树、成员、上级）；管理员可邀请、停用、移交、批量激活待处理成员</td></tr>
+        <tr><td><b>角色</b></td><td>成员列表里改角色；只有 OWNER 能授予/撤销管理员；最后管理员保护提示</td></tr>
+        <tr><td><b>登录与 SSO 配置</b></td><td>账号密码/手机/微信开关；SSO 服务商增删改（复用消息应用凭据）；强制 SSO 开关；连通性检查</td></tr>
+        <tr><td><b>办公软件</b></td><td>飞书/Lark、钉钉、企业微信各自一张面板：品牌标记、应用凭证、启用状态、设置向导；以后新增套件只加一条定义和一张面板。凭证与「组织同步」的权威来源是同一套配置</td></tr>
+        <tr><td><b>邀请接受 / 密码找回</b></td><td>邀请链接或短信进入接受页，设密码或首次绑定 SSO；忘记密码走验证码重置；入口按公司登录配置显示</td></tr>
+        <tr><td><b>我的登录设备</b></td><td>当前用户的会话列表（设备、IP、最后活跃），可强制下线；停用、改密、离职时自动吊销</td></tr>
+        <tr><td><b>组织同步</b></td><td>AUTO / MANUAL 开关；选权威来源；立即同步；同步状态；冲突与待处理列表</td></tr>
+        <tr><td><b>审计</b></td><td>登录、角色、同步、令牌、管理员操作</td></tr>
+      </tbody>
+    </table></div>
+    <div class="stack-text prose">
+      <p class="note">本表是页面规划。现状：登录方式开关与强制 SSO 在「登录配置」页；SSO 服务商没有独立配置页，配置复用公司级集成设置，<code>sso_provider</code> 表未建（见第 3 节）。</p>
+    </div>
+  </section>
+
+  <section id="s14">
+    <h2><span class="num">14</span>演进：阶段一已完成，阶段二规划</h2>
+
+    <h3>阶段一：已完成</h3>
+    <div class="stack-text prose">
+      <p>下列能力已有代码与用例支撑，对应第 3 节标为「已实现」的行。</p>
+    </div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>主题</th><th>已落地内容</th></tr></thead>
+      <tbody>
+        <tr><td>租户与公司</td><td>公司隔离与 fail-closed 存储、配额与用量只读展示、OWNER 作为公司属性、管理员授予 / 撤销限制、所有权转让、公司信息页、停用公司禁止登录</td></tr>
+        <tr><td>身份与认证</td><td>密码 / 手机验证码 / 企业微信 / 飞书 / 钉钉 / OIDC 登录、强制 SSO、MFA（TOTP，支持公司级强制）、短信找回密码、登录失败锁定、邀请（一次性链接）、会话与设备（列表 / 下线 / 改密与离职吊销）、统一 <code>api_token</code> 个人令牌</td></tr>
+        <tr><td>组织架构</td><td>部门树与一人多部门、定时全量同步、Webhook 增量（签名与幂等）、外部 id / 手机号 / 邮箱匹配、待处理与批量激活、冲突检测与处理、失败退避重试、离职交接、AUTO / MANUAL 切换提示、同步历史</td></tr>
+        <tr><td>权限、隔离与审计</td><td>管理员路径拦截、资源级归属判断、存储 / 后台线程 / 路径隔离测试、统一审计（覆盖、CSV / JSON 导出、保留期）、项目部门可见性、guest 基础访问范围</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>阶段二：规划</h3>
+    <div class="stack-text prose">
+      <p>下列是未做或只完成一部分的工作，按优先级排列；标「需决策」的需要先定规则再动手。</p>
+    </div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>优先级</th><th>内容</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td>P1</td><td>数据生命周期</td><td>保留期、公司 / 个人数据导出、删除；删除由平台系统执行，本系统只读并提供导出。需决策：默认保留多久、导出范围、物理删还是脱敏</td></tr>
+        <tr><td>P1</td><td>安全基线</td><td>HTTPS 下 Cookie 加 <code>Secure</code>；CSRF 给出明确结论（保持关闭 + SameSite）；数据密钥轮换演练。需决策：CSRF 是否维持关闭</td></tr>
+        <tr><td>P2</td><td>SSO 收尾</td><td>OIDC 增加 PKCE；SSO 单点登出（provider 侧 logout）</td></tr>
+        <tr><td>P2</td><td>文件 / 需求部门可见性</td><td>与项目一致：可指定部门只读可见；现有成员与归属规则不变</td></tr>
+        <tr><td>P3</td><td>统一令牌表与服务层权限层</td><td>把 Worker / 自动化令牌并入 <code>api_token</code>；补统一的用例级权限检查。收益中等、风险较高，建议单独排期</td></tr>
+        <tr><td>P4</td><td>产品可选项</td><td>短信 / 推送第二因子、guest 更细粒度隔离、密码复杂度策略、多实例共享会话 / 限次存储；按客户需求再做</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+
+  <section id="s15">
+    <h2><span class="num">15</span>风险与待定</h2>
+    <div class="stack-text prose">
+      <ul>
+        <li><b>所有权锁死</b>：OWNER 离职或被误操作；OWNER 不能被直接停用/删除，只能转让，转让需二次确认。</li>
+        <li><b>管理员越权</b>：管理员拥有设置权限不等于拥有内容权限；服务层按资源判断，避免「管理员能看所有人文件」。</li>
+        <li><b>SSO 身份冲突</b>：同一个人多个渠道、手机号变更、外部 id 复用；以外部 id 优先，冲突进人工处理。</li>
+        <li><b>组织同步覆盖人工修改</b>：切回 AUTO 后同步会覆盖组织字段；切换时明确提示，冲突列表可见。</li>
+        <li><b>待处理成员不自动建号</b>：同步只产出名单，必须管理员激活才能登录；新员工从入职到能登录之间需要一次人工操作。</li>
+        <li><b>会话安全</b>：CSRF 目前关闭、依赖 SameSite；是否开启 CSRF 需要评估现有前端调用。</li>
+        <li><b>部门可见性</b>：部门一改，可见范围跟着变；需要明确的生效与撤销规则。</li>
+        <li><b>配额改由谁定</b>：当前没有平台管理系统；OWNER 能否自助改配额待定，暂定只读。</li>
+        <li><b>待定</b>：外部协作者的边界；MFA 是否默认要求；组织同步的失败告警渠道；停用公司后数据保留多久。</li>
+      </ul>
+    </div>
+  </section>
+
+  <section id="s16">
+    <h2><span class="num">16</span>补充能力（本次补全）</h2>
+    <div class="stack-text prose">
+      <p>下面这些是原文没有写清、但上线前必须定的能力。它们不属于新的产品方向，都是本文已有角色、认证、组织、审计四条主线的缺口。其中邀请与开通、密码找回与登录保护、会话管理、令牌模型细化、组织同步冲突 / 增量 / 重试、MFA 等已在阶段一落地（见第 14 节）；其余随阶段二推进。</p>
+    </div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>能力</th><th>为什么需要</th><th>设计要点</th></tr></thead>
+      <tbody>
+        <tr><td><b>邀请与开通</b></td><td>原文只写「管理员邀请成员」，没有邀请机制；现在只能管理员建号并手填密码</td><td>邀请链接/短信两种；有效期与一次性令牌；接受页设密码或首次 SSO 绑定；邀请未接受前不建号；邀请与接受都入审计</td></tr>
+        <tr><td><b>密码找回与登录保护</b></td><td>只有管理员重置密码，员工忘记密码没有自助路径；密码登录也没有防爆破</td><td>手机验证码找回（与登录同一个短信通道）；重置令牌有效期；连续失败次数与临时锁定；失败原因只记审计，不向客户端泄露账号是否存在</td></tr>
+        <tr><td><b>会话管理</b></td><td>原文要求「停用/改密/离职即吊销」，但没有会话模型；现在会话在内存，无法强制下线</td><td><code>session</code> 表：id、company、user、创建/最后活跃/过期、吊销时间、IP、UA；「我的登录设备」可强制下线；停用、改密、离职、所有权转让时吊销；SSO 登出传播（SLO）作为后续</td></tr>
+        <tr><td><b>令牌模型细化</b></td><td>原文要求令牌绑定公司 + 范围 + 过期 + 可吊销，但没有统一的 <code>api_token</code></td><td>统一表：类型（MCP / 自动化 / Worker / 网关）、公司、用户或 Agent、范围、过期、哈希、最后使用、吊销；签发与吊销接口；密钥只显一次；吊销入审计</td></tr>
+        <tr><td><b>组织同步冲突处理</b></td><td>原文有「冲突列表」，没有冲突模型和处理动作</td><td><code>org_sync_conflict</code>：类型（同名不同手机号 / 部门对不上 / 上级不在公司）、外部数据、建议动作、状态；管理员选择「采用外部 / 保留本地 / 绑定到已有账号」；处理结果入审计</td></tr>
+        <tr><td><b>增量同步与重试</b></td><td>原文把 Webhook 增量列为后续，但没定协议；全量每小时对大规模通讯录不现实</td><td>事件：成员加入/离开/调部门/改上级；签名校验、幂等键（事件 id + 时间）；失败重试与退避；连续失败告警；全量作为兜底</td></tr>
+        <tr><td><b>离职交接联动</b></td><td>手工停用有 <code>EmployeeLeft</code> 与交接记录；同步导致的离职直接停用账号，不触发交接</td><td>同步停用也发布 <code>EmployeeLeft</code>；资产（Agent / 任务 / 文件 / 记忆）接收人默认直属上级，没有上级时公司管理员兜底；交接记录可查、入审计；同时吊销会话与令牌</td></tr>
+        <tr><td><b>激活后的登录方式</b></td><td>原文要求「激活后只能 SSO 登录」，但激活建号的方式没有写</td><td>激活不设密码；登录方式由公司登录配置决定（仅 SSO 时不给手机验证码入口）；首次登录完成身份绑定；管理员可事后重置密码或改登录方式</td></tr>
+        <tr><td><b>数据生命周期</b></td><td>原文只写「停用后数据保留」，没有保留期、导出与删除</td><td>停用公司：禁止登录、数据只读；保留期到后删除或导出；用户离职可导出其数据；删除动作入审计；生命周期由平台系统执行，本系统只读</td></tr>
+        <tr><td><b>审计治理</b></td><td>原文写「先不做自动清理」，没有导出、防篡改与脱敏规则</td><td>只追加（无更新/删除接口）；保留期与导出（CSV/JSON）；敏感字段沿用 <code>[redacted]</code> 规则；成员只可见自己的登录事件</td></tr>
+        <tr><td><b>配额展示与超限语义</b></td><td>配额已经在对话/任务入口拦截，但公司侧看不到用量与上限，超限提示也不统一</td><td>公司基本信息页只读展示三项配额与当前用量；超限统一提示「联系平台管理员」；个人月度额度与公司配额分开说明，避免混淆</td></tr>
+        <tr><td><b>SSO 身份冲突与重绑</b></td><td>原文把它列为风险，没有处理规则；手机号全局唯一与外部身份复用会撞车</td><td>一个外部身份只能绑一个人；解绑后才能重绑；同一手机号属于另一人时进冲突队列；不按手机号/邮箱自动合并账号</td></tr>
+        <tr><td><b>安全基线</b></td><td>CSRF 关闭列为待定；Cookie 的 Secure、密钥轮换没有结论</td><td>HTTPS 下 Cookie 加 Secure；CSRF 评估后给出开启或维持关闭的结论；公司数据密钥轮换方案（重加密已有密文）</td></tr>
+        <tr><td><b>平台运维边界</b></td><td>原文说平台管理在另一套系统，但没写本系统暴露什么</td><td>本系统只读展示公司状态与配额、导出审计；停用/删除公司、调整配额只在平台系统执行，避免两套入口互相覆盖</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+
+  <footer class="doc-foot">
+    <span>多租户与权限 · v0.6</span><span>与《项目实现方案》《消息渠道与对外连接》配套阅读</span>
+  </footer>
+</div>
+<script src="nav.js"></script>
+</body>
+</html>

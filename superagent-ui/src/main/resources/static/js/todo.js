@@ -24,7 +24,7 @@ const tdel = {
   messages: document.getElementById("todoMessages"),
 };
 let notices = [];
-let todoFilter = "all";
+let todoFilter = remembered("superagent.todo.filter", "all");
 
 const TODO_KIND = {
   confirm: { icon: "⚠️", label: "todo.kindConfirm" },
@@ -34,10 +34,20 @@ const TODO_KIND = {
 };
 
 async function loadTodos() {
+  rqTodoPageShown();
   try { notices = (await api.listNotices()) || []; } catch (e) { notices = []; showToast(e.message, true); }
+  loadTodoQuestions();
   renderTodos();
   if (todoFilter === "messages") loadInbox();
   else api.ibSummary().then(s => { if (s) setTodoMessagesCount(s.today); }).catch(() => {});
+}
+
+// What each waiting task asked when the list was loaded: a yes given here is to that, not to whatever it asks later.
+let todoQuestions = new Map();
+async function loadTodoQuestions() {
+  const ids = notices.filter(n => isOpenNotice(n) && n.kind === "confirm" && n.linkType === "task").map(n => n.linkId);
+  const cards = ids.length ? await api.taskCards(ids.slice(0, 100)).catch(() => []) : [];
+  todoQuestions = new Map((cards || []).filter(c => c.question).map(c => [c.id, c.question.id]));
 }
 
 /** Today's received messages, on the "Messages" tab. */
@@ -128,7 +138,11 @@ async function renderTodoStats() {
       el.append(v, l);
       if (m.filter) {
         el.type = "button";
-        el.addEventListener("click", () => { todoFilter = todoFilter === m.filter ? "all" : m.filter; renderTodos(); });
+        el.addEventListener("click", () => {
+          todoFilter = todoFilter === m.filter ? "all" : m.filter;
+          remember("superagent.todo.filter", todoFilter);
+          renderTodos();
+        });
       }
       return el;
     }));
@@ -197,6 +211,10 @@ function todoActions(n) {
   const read = [L("todo.markRead"), () => api.noticeAction(n.id, "done")];
   switch (n.kind) {
     case "confirm":
+      if (n.linkType === "requirement") {
+        const [projectId, key] = String(n.linkId).split("|");
+        return [[L("rq.open"), () => rqOpenIn(projectId, key), true], ignore];
+      }
       return n.linkType === "superagent"
         ? [[L("todo.review"), openSuperAgentPlan, true], ignore]
         // Saying yes needs no page: the task carries on. Looking first is a click away.
@@ -208,8 +226,15 @@ function todoActions(n) {
     case "action":
       // To-dos come from received messages: the stream is where to read them in full.
       return [[L("todo.toTask"), async () => { await api.todoToTask(n.linkId); showToast(L("ib.tasked"), false); }, true],
+        ...(projectList.some(p => p.status !== "archived")
+          ? [[L("rq.todoToReq"), () => rqTodoToRequirement(n.linkId, n.title)]] : []),
         [L("todo.markDone"), () => api.todoStatus(n.linkId, "done")],
-        [L("todo.sourceMessages"), () => { todoFilter = "messages"; renderTodos(); loadInbox(); }], ignore];
+        [L("todo.sourceMessages"), () => {
+          todoFilter = "messages";
+          remember("superagent.todo.filter", todoFilter);
+          renderTodos();
+          loadInbox();
+        }], ignore];
     case "done":
       return [[L("todo.viewResult"), async () => { await api.noticeAction(n.id, "done"); openTaskFromTodo(n.linkId); }, true], read];
     default:
@@ -225,7 +250,7 @@ function todoActions(n) {
 }
 
 async function confirmTaskFromTodo(taskId) {
-  const res = await api.taskMessage(taskId, L("tasks.confirmReply"), [], []);
+  const res = await api.taskMessage(taskId, L("tasks.confirmReply"), [], [], todoQuestions.get(taskId));
   if (!res.ok) {
     const body = await res.json().catch(() => null);
     throw new Error((body && body.message) || L("tasks.steerFailed"));
@@ -256,6 +281,7 @@ tdel.tabs.addEventListener("click", e => {
   const t = e.target.closest(".ws-tab");
   if (!t) return;
   todoFilter = t.dataset.filter;
+  remember("superagent.todo.filter", todoFilter);
   renderTodos();
   if (todoFilter === "messages") loadInbox();
 });

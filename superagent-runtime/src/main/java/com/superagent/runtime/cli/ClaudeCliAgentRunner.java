@@ -11,6 +11,8 @@ import com.superagent.core.chat.AgentRunner;
 import com.superagent.core.chat.AgentType;
 import com.superagent.core.chat.Cancellation;
 import com.superagent.core.chat.ImageAttachment;
+import com.superagent.core.process.Placeholders;
+import com.superagent.core.process.StagedFile;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -18,20 +20,17 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import java.io.BufferedReader;
-import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Optional;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -45,7 +44,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * same working directory.
  */
 @Component
-public class ClaudeCliAgentRunner implements AgentRunner {
+public class ClaudeCliAgentRunner implements AgentRunner, com.superagent.core.process.IdleProcesses {
 
     private static final Logger log = LoggerFactory.getLogger(ClaudeCliAgentRunner.class);
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -87,6 +86,12 @@ public class ClaudeCliAgentRunner implements AgentRunner {
                 : null;
     }
 
+    @Override
+    public int closeIdle(String worker) {
+        ClaudeWarmSessions w = warm;
+        return w == null ? 0 : w.closeIdleOn(worker);
+    }
+
     /** Tests: keep the CLI running between turns. */
     ClaudeWarmSessions enableWarm(com.superagent.runtime.mcp.McpGrants grants, java.time.Duration idle, int max) {
         warm = new ClaudeWarmSessions(this, grants, idle, max);
@@ -112,13 +117,26 @@ public class ClaudeCliAgentRunner implements AgentRunner {
     }
 
     /** Where the CLI runs and with what: the search path and the run's endpoint and key. */
-    ProcessBuilder processFor(List<String> cmd, AgentRunRequest request) {
-        ProcessBuilder pb = new ProcessBuilder(cmd).directory(new File(request.workspaceDir())).redirectErrorStream(false);
-        if (cliPaths != null) {
-            cliPaths.apply(pb);
+    com.superagent.core.process.LaunchedProcess launch(List<String> cmd, AgentRunRequest request, StagedFile... staged)
+            throws IOException {
+        java.util.Map<String, String> env = new java.util.LinkedHashMap<>();
+        applyEnvironment(env, request);
+        com.superagent.core.process.LaunchSpec spec = com.superagent.core.process.LaunchSpec
+                .in(com.superagent.core.workspace.WorkspaceRef.of(request.workspaceDir()), cmd).findCli(cliPaths != null).env(env)
+                .confined(request.addDirs()).key(request.runKey())
+                .companyKey(request.credential() != null);
+        for (StagedFile f : staged) {
+            if (f != null) {
+                spec = spec.stage(f);
+            }
         }
-        applyEnvironment(pb, request);
-        return pb;
+        return com.superagent.runtime.process.Processes.launcher().launch(spec);
+    }
+
+    /** Takes the platform's tools as a flag on each run, so the CLI's own login on the machine is enough. */
+    @Override
+    public boolean runsOnOwnSignIn() {
+        return true;
     }
 
     @Override
@@ -131,19 +149,45 @@ public class ClaudeCliAgentRunner implements AgentRunner {
      * first: Claude Code prefers an API key over a token, so a leftover one would silently win over the choice.
      */
     /** The run's endpoint and key; a subclass running Claude Code against another vendor adds what it needs. */
-    protected void applyEnvironment(ProcessBuilder pb, AgentRunRequest request) {
-        applyCredential(pb, request.credential());
+    protected void applyEnvironment(java.util.Map<String, String> env, AgentRunRequest request) {
+        applyCredential(env, request.credential());
+        pinHelperModelsToRun(env, request);
+        // Another company's runs keep their own config dir (transcripts, settings, login), not the operator's ~/.claude.
+        env.put("CLAUDE_CONFIG_DIR", Placeholders.cliConfig("claude")); // left out where the company has none of its own
         // No update check, telemetry or error reporting on each run: measured 4.7s → 3.2s to the CLI's first event.
-        pb.environment().put("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+        env.put("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
         // Some platform tools take minutes (transcribing an hour of audio).
-        pb.environment().put("MCP_TOOL_TIMEOUT", String.valueOf(com.superagent.runtime.mcp.McpGrants.TOOL_TIMEOUT_SECONDS * 1000L));
+        env.put("MCP_TOOL_TIMEOUT", String.valueOf(com.superagent.runtime.mcp.McpGrants.TOOL_TIMEOUT_SECONDS * 1000L));
+        applyContextLimits(env);
+        if (request.thinkingTokens() != null) {
+            env.put("MAX_THINKING_TOKENS", String.valueOf(request.thinkingTokens()));
+        }
     }
 
-    static void applyCredential(ProcessBuilder pb, com.superagent.core.chat.RunCredential credential) {
+    /** What a command prints is kept in the conversation and re-read on every later request: cap it at this. */
+    static final int BASH_OUTPUT_CHARS = 12_000;
+    /** An MCP tool's result, likewise (in tokens). */
+    static final int MCP_OUTPUT_TOKENS = 8_000;
+    /**
+     * Compact when the conversation reaches this share of the window, instead of near the end: every request re-reads
+     * the whole conversation, so a long turn at 190k tokens costs about twice as much per request as one kept at 100k.
+     */
+    static final int AUTOCOMPACT_PERCENT = 55;
+
+    /**
+     * Keeps a long run's context, and so the cost of each of its requests, down. The output that's cut is the middle of
+     * a long log; the CLI keeps its head and tail, which is where a build's or a test's result is.
+     */
+    static void applyContextLimits(java.util.Map<String, String> env) {
+        env.putIfAbsent("BASH_MAX_OUTPUT_LENGTH", String.valueOf(BASH_OUTPUT_CHARS));
+        env.putIfAbsent("MAX_MCP_OUTPUT_TOKENS", String.valueOf(MCP_OUTPUT_TOKENS));
+        env.putIfAbsent("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", String.valueOf(AUTOCOMPACT_PERCENT));
+    }
+
+    static void applyCredential(java.util.Map<String, String> env, com.superagent.core.chat.RunCredential credential) {
         if (credential == null) {
             return;
         }
-        var env = pb.environment();
         env.remove("ANTHROPIC_API_KEY");
         env.remove("ANTHROPIC_AUTH_TOKEN");
         env.remove("ANTHROPIC_BASE_URL");
@@ -151,6 +195,23 @@ public class ClaudeCliAgentRunner implements AgentRunner {
             env.put("ANTHROPIC_BASE_URL", credential.baseUrl());
         }
         env.put(credential.bearer() ? "ANTHROPIC_AUTH_TOKEN" : "ANTHROPIC_API_KEY", credential.apiKey());
+    }
+
+    /**
+     * Managed runs: Claude Code's helper / Haiku side-calls would otherwise request a different model id than the
+     * run token was issued for. Point those env slots at this turn's model so they stay on the same grant.
+     */
+    static void pinHelperModelsToRun(java.util.Map<String, String> env, AgentRunRequest request) {
+        var credential = request.credential();
+        String model = request.model();
+        if (credential == null || !credential.bearer() || credential.baseUrl() == null
+                || model == null || model.isBlank()) {
+            return;
+        }
+        env.put("ANTHROPIC_SMALL_FAST_MODEL", model);
+        env.put("ANTHROPIC_DEFAULT_HAIKU_MODEL", model);
+        env.put("ANTHROPIC_DEFAULT_SONNET_MODEL", model);
+        env.put("ANTHROPIC_DEFAULT_OPUS_MODEL", model);
     }
 
     @Override
@@ -161,6 +222,7 @@ public class ClaudeCliAgentRunner implements AgentRunner {
             // A first turn that failed (e.g. on a rejected key) already began this session's conversation, so a
             // retry under the same --session-id is refused: continue that conversation instead.
             log.info("session {}: conversation already started by an earlier attempt; resuming it", request.sessionId());
+            request = request.withRunKey(com.superagent.runtime.process.Processes.nextRetryKey(request.runKey()));
             retry = attempt(request.withAgentSessionId(request.sessionId()), sink, cancellation, seq);
         }
         if (retry == Retry.NEW_CONVERSATION && !cancellation.isCancelled()) {
@@ -173,6 +235,7 @@ public class ClaudeCliAgentRunner implements AgentRunner {
                     "Previous conversation for this session was not found; continuing in a new conversation "
                             + "(same session id, same workspace — earlier context is not available).",
                     Instant.now()));
+            request = request.withRunKey(com.superagent.runtime.process.Processes.nextRetryKey(request.runKey()));
             attempt(request.withAgentSessionId(null), sink, cancellation, seq);
         }
     }
@@ -189,42 +252,38 @@ public class ClaudeCliAgentRunner implements AgentRunner {
             emitError(sink, request, seq.getAndIncrement(), "Cannot read attached image: " + e.getMessage());
             return Retry.NONE;
         }
-        Path settingsFile;
+        StagedFile settings;
         try {
-            settingsFile = writeRunSettings(request);
+            settings = runSettings(request);
         } catch (IOException e) {
             // Without it the machine's own config could send this key to another endpoint: don't run.
             emitError(sink, request, seq.getAndIncrement(), "Cannot prepare the run's settings: " + e.getMessage());
             return Retry.NONE;
         }
-        Path mcpConfigFile = writeMcpConfig(request);
-        List<String> cmd = buildCommand(request, mcpConfigFile, settingsFile);
-        // Never log the prompt: with images it's on stdin; otherwise it's the last argv entry.
-        log.info("session {} running: {} (cwd={}, images={})", request.sessionId(),
-                String.join(" ", stdinMessage != null ? cmd : cmd.subList(0, cmd.size() - 1)),
-                request.workspaceDir(), request.images().size());
+        StagedFile mcpConfig = mcpConfig(request);
+        List<String> cmd = buildCommand(request, mcpConfig == null ? null : mcpConfig.path(),
+                settings == null ? null : settings.path());
+        // argv also carries the system prompt, MCP configuration and sometimes the user prompt: log metadata only.
+        log.info("session {} starting claude (cwd={}, model={}, images={})", request.sessionId(),
+                request.workspaceDir(), request.model(), request.images().size());
 
-        ProcessBuilder pb = processFor(cmd, request);
-
-        Process process;
+        com.superagent.core.process.LaunchedProcess process;
         try {
-            process = CliProcesses.track(pb.start());
+            process = launch(cmd, request, settings, mcpConfig);
             if (stdinMessage != null) {
-                try (OutputStream stdin = process.getOutputStream()) {
+                try (OutputStream stdin = process.stdin()) {
                     stdin.write(stdinMessage.getBytes(StandardCharsets.UTF_8));
                 }
             }
         } catch (IOException e) {
             emitError(sink, request, seq.getAndIncrement(), "Failed to start agent: " + e.getMessage());
-            deleteQuietly(mcpConfigFile);
-            deleteQuietly(settingsFile);
             return Retry.NONE;
         }
 
         // Let the orchestrator stop this turn by killing the subprocess.
-        cancellation.onCancel(() -> CliProcesses.kill(process)); // with its children: a tool it started must not live on
+        cancellation.onCancel(process::kill); // with its children: a tool it started must not live on
 
-        Thread stderr = new Thread(() -> drainStderr(process.getErrorStream(), request.sessionId(), stderrTail),
+        Thread stderr = new Thread(() -> drainStderr(process.stderr(), request.sessionId(), stderrTail),
                 "claude-stderr-" + request.sessionId());
         stderr.setDaemon(true);
         stderr.start();
@@ -232,7 +291,7 @@ public class ClaudeCliAgentRunner implements AgentRunner {
         ClaudeStreamParser parser = new ClaudeStreamParser(); // per run: it tracks this run's token usage
         String conversation = null;
         try (BufferedReader reader = new BufferedReader(
-                new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+                new InputStreamReader(process.stdout(), StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
                 if (line.isBlank()) {
@@ -261,12 +320,12 @@ public class ClaudeCliAgentRunner implements AgentRunner {
                     emitUsage(request, sink, seq, e.usage());
                 }
             }
-            if (!process.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
-                process.destroyForcibly();
+            if (!process.waitFor(java.time.Duration.ofSeconds(timeoutSeconds))) {
+                process.kill();
                 emitError(sink, request, seq.getAndIncrement(), "Agent timed out after " + timeoutSeconds + "s");
                 return Retry.NONE;
             }
-            int code = process.exitValue();
+            int code = process.exitCode();
             if (code != 0) {
                 log.warn("session {} claude exited with code {}", request.sessionId(), code);
                 if (!concluded && !conversationMissing && !cancellation.isCancelled()) {
@@ -284,15 +343,18 @@ public class ClaudeCliAgentRunner implements AgentRunner {
                 }
             }
         } catch (IOException e) {
-            process.destroyForcibly();
-            emitError(sink, request, seq.getAndIncrement(), "Agent run failed: " + e.getMessage());
+            process.kill();
+            // A turn the platform ended on purpose (its tool budget, a stop) closes the stream: not a failure.
+            if (!cancellation.isCancelled()) {
+                emitError(sink, request, seq.getAndIncrement(), "Agent run failed: " + e.getMessage());
+            }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            process.destroyForcibly();
-            emitError(sink, request, seq.getAndIncrement(), "Agent run interrupted");
+            process.kill();
+            if (!cancellation.isCancelled()) {
+                emitError(sink, request, seq.getAndIncrement(), "Agent run interrupted");
+            }
         } finally {
-            deleteQuietly(mcpConfigFile);
-            deleteQuietly(settingsFile);
             emitUnreported(request, sink, seq, parser, conversation);
         }
         return conversationMissing ? Retry.NEW_CONVERSATION : Retry.NONE;
@@ -305,8 +367,8 @@ public class ClaudeCliAgentRunner implements AgentRunner {
             sink.emit(new AgentEvent(request.sessionId(), null, seq.getAndIncrement(),
                     AgentEventType.USAGE, String.valueOf(turn.costUsd()), Instant.now()));
         }
-        Tokens.emit(sink, request.sessionId(), seq.getAndIncrement(),
-                Tokens.withContext(withModel(turn.tokens(), request.model()), usage.contextTokens()));
+        Tokens.emit(sink, request.sessionId(), seq.getAndIncrement(), Tokens.withRequests(
+                Tokens.withContext(withModel(turn.tokens(), request.model()), usage.contextTokens()), usage.requests()));
     }
 
     /** Stopped, timed out or crashed before its result: what the calls so far used is still billed. */
@@ -315,29 +377,58 @@ public class ClaudeCliAgentRunner implements AgentRunner {
         List<com.superagent.core.usage.TokenUsage> used = parser.unreportedTokens();
         if (!used.isEmpty()) {
             ledger.forget(conversation);
-            Tokens.emit(sink, request.sessionId(), seq.getAndIncrement(),
-                    Tokens.withContext(withModel(used, request.model()), parser.contextTokens()));
+            Tokens.emit(sink, request.sessionId(), seq.getAndIncrement(), Tokens.withRequests(
+                    Tokens.withContext(withModel(used, request.model()), parser.contextTokens()), parser.requests()));
         }
     }
 
     /** Usage the CLI didn't name a model for runs on the one requested (or, with none, the CLI's own default). */
     static List<com.superagent.core.usage.TokenUsage> withModel(List<com.superagent.core.usage.TokenUsage> usage, String model) {
         String fallback = model == null || model.isBlank() ? "default" : model;
-        return usage.stream().map(u -> u.model() != null ? u : new com.superagent.core.usage.TokenUsage(fallback, u.input(),
-                u.cacheRead(), u.cacheWrite(), u.cacheWrite1h(), u.output(), u.reasoning(), u.cliCostUsd())).toList();
+        java.util.Map<String, com.superagent.core.usage.TokenUsage> byModel = new java.util.LinkedHashMap<>();
+        for (var u : usage) {
+            String named = u.model() == null ? fallback : canonicalRelayModel(u.model(), fallback);
+            var normalized = new com.superagent.core.usage.TokenUsage(named, u.input(), u.cacheRead(), u.cacheWrite(),
+                    u.cacheWrite1h(), u.output(), u.reasoning(), u.cliCostUsd(), u.contextTokens(), u.requests());
+            byModel.merge(named, normalized, (a, b) -> new com.superagent.core.usage.TokenUsage(named,
+                    a.input() + b.input(), a.cacheRead() + b.cacheRead(), a.cacheWrite() + b.cacheWrite(),
+                    a.cacheWrite1h() + b.cacheWrite1h(), a.output() + b.output(), a.reasoning() + b.reasoning(),
+                    a.cliCostUsd() != null && b.cliCostUsd() != null ? a.cliCostUsd() + b.cliCostUsd() : null,
+                    Math.max(a.contextTokens(), b.contextTokens()), a.requests() + b.requests()));
+        }
+        return List.copyOf(byModel.values());
+    }
+
+    /** Only map a relay alias when its family and version exactly match the requested Claude model. */
+    private static String canonicalRelayModel(String name, String requested) {
+        var alias = java.util.regex.Pattern.compile("(?i)^MaaS_Cl_(Opus|Sonnet|Haiku)_(\\d+)\\.(\\d+)(?:_.*)?$").matcher(name);
+        if (!alias.matches()) return name;
+        String canonical = "claude-" + alias.group(1).toLowerCase(java.util.Locale.ROOT)
+                + "-" + alias.group(2) + "-" + alias.group(3);
+        return canonical.equalsIgnoreCase(requested) ? requested : name;
+    }
+
+    /** Claude Code's own tools by name; an allowlist entry may narrow one, as in {@code Bash(git:*)}. */
+    static final java.util.Set<String> BUILT_IN_TOOLS = java.util.Set.of("Bash", "Read", "Edit", "Write", "MultiEdit",
+            "Glob", "Grep", "NotebookEdit", "WebFetch", "WebSearch", "TodoWrite", "Task", "Agent");
+
+    /** The built-in tools an allowlist names, in its order; empty (no built-in tools at all) when it names none. */
+    static List<String> builtInTools(List<String> allowed) {
+        return allowed.stream().map(t -> t.contains("(") ? t.substring(0, t.indexOf('(')) : t).map(String::strip)
+                .filter(BUILT_IN_TOOLS::contains).distinct().toList();
     }
 
     // Package-private for unit testing of the argv assembly (persona injection, flag ordering).
-    List<String> buildCommand(AgentRunRequest request, Path mcpConfigFile) {
+    List<String> buildCommand(AgentRunRequest request, String mcpConfigFile) {
         return buildCommand(request, mcpConfigFile, null);
     }
 
-    List<String> buildCommand(AgentRunRequest request, Path mcpConfigFile, Path settingsFile) {
+    List<String> buildCommand(AgentRunRequest request, String mcpConfigFile, String settingsFile) {
         return buildCommand(request, mcpConfigFile, settingsFile, false);
     }
 
     /** {@code kept}: the CLI stays running and reads each turn's message from stdin. */
-    List<String> buildCommand(AgentRunRequest request, Path mcpConfigFile, Path settingsFile, boolean kept) {
+    List<String> buildCommand(AgentRunRequest request, String mcpConfigFile, String settingsFile, boolean kept) {
         List<String> cmd = new ArrayList<>();
         cmd.add(command);
         cmd.add("-p");
@@ -350,6 +441,10 @@ public class ClaudeCliAgentRunner implements AgentRunner {
             cmd.add("--model");
             cmd.add(request.model());
         }
+        if (request.effort() != null) {
+            cmd.add("--effort");
+            cmd.add(request.effort());
+        }
 
         // A new conversation also gets the agent's memory; a resumed one already has its history.
         String systemPrompt = request.isFirstTurn() ? request.systemPromptWithMemory() : request.systemPrompt();
@@ -360,7 +455,11 @@ public class ClaudeCliAgentRunner implements AgentRunner {
 
         if (mcpConfigFile != null) {
             cmd.add("--mcp-config");
-            cmd.add(mcpConfigFile.toString());
+            cmd.add(mcpConfigFile);
+        }
+        for (String dir : request.addDirs()) {
+            cmd.add("--add-dir"); // the configured code directories: its file tools may edit there, not only the workspace
+            cmd.add(dir);
         }
         // Only the run's own MCP servers: not whatever the server's account set up for itself (slower to start, and
         // not the company's to hand an agent).
@@ -374,7 +473,11 @@ public class ClaudeCliAgentRunner implements AgentRunner {
             cmd.add(request.agentSessionId());
         }
 
-        if (request.skipPermissions()) {
+        if (request.textOnly()) {
+            cmd.add("--tools");
+            cmd.add("");
+            cmd.add("--disable-slash-commands");
+        } else if (request.skipPermissions()) {
             log.warn("session {} starting with --dangerously-skip-permissions: the agent may run any tool "
                     + "without approval. Enable superagent.agent.skip-permissions only in an isolated sandbox.",
                     request.sessionId());
@@ -382,11 +485,15 @@ public class ClaudeCliAgentRunner implements AgentRunner {
         } else if (request.allowedTools() != null && !request.allowedTools().isEmpty()) {
             cmd.add("--allowedTools");
             cmd.add(String.join(" ", request.allowedTools()));
+            // Load only the built-in tools the run may use: each one's description rides along with every request
+            // (the CLI loads them all by default), and a tool it isn't allowed is only ever a denied attempt.
+            cmd.add("--tools");
+            cmd.add(String.join(",", builtInTools(request.allowedTools())));
         }
 
         if (settingsFile != null) {
             cmd.add("--settings");
-            cmd.add(settingsFile.toString());
+            cmd.add(settingsFile);
         }
         if (kept || !request.images().isEmpty()) {
             // Images can only travel as content blocks, so the whole message goes on stdin instead.
@@ -413,7 +520,7 @@ public class ClaudeCliAgentRunner implements AgentRunner {
             ObjectNode source = content.addObject().put("type", "image").putObject("source");
             source.put("type", "base64");
             source.put("media_type", image.mediaType());
-            source.put("data", Base64.getEncoder().encodeToString(Files.readAllBytes(Path.of(image.path()))));
+            source.put("data", Base64.getEncoder().encodeToString(com.superagent.runtime.attachment.ImageAttachmentStore.bytes(image)));
         }
         if (request.prompt() != null && !request.prompt().isBlank()) {
             content.addObject().put("type", "text").put("text", request.prompt());
@@ -431,7 +538,7 @@ public class ClaudeCliAgentRunner implements AgentRunner {
      * as in the environment because a CLI's settings files outrank its environment: a relay in the machine's or the
      * workspace's settings would otherwise take the run, and the key with it. A file, since keys never go in argv.
      */
-    static Path writeRunSettings(AgentRunRequest request) throws IOException {
+    static StagedFile runSettings(AgentRunRequest request) throws IOException {
         var credential = request.credential();
         if (credential == null && request.images().isEmpty()) {
             return null;
@@ -450,37 +557,25 @@ public class ClaudeCliAgentRunner implements AgentRunner {
             // Blank the other one: set in a settings file, it would win or be sent alongside.
             env.put("ANTHROPIC_API_KEY", credential.bearer() ? "" : credential.apiKey());
             env.put("ANTHROPIC_AUTH_TOKEN", credential.bearer() ? credential.apiKey() : "");
+            if (credential.bearer() && credential.baseUrl() != null
+                    && request.model() != null && !request.model().isBlank()) {
+                String model = request.model();
+                env.put("ANTHROPIC_SMALL_FAST_MODEL", model);
+                env.put("ANTHROPIC_DEFAULT_HAIKU_MODEL", model);
+                env.put("ANTHROPIC_DEFAULT_SONNET_MODEL", model);
+                env.put("ANTHROPIC_DEFAULT_OPUS_MODEL", model);
+            }
         }
-        Path file = Files.createTempFile("superagent-settings-", ".json"); // owner-only: it can hold a key
-        Files.writeString(file, JSON.writeValueAsString(root), StandardCharsets.UTF_8);
-        return file;
+        // Holds the key (a listed exception to keys only in the environment): private to the run, removed with it.
+        return StagedFile.text(Placeholders.run("settings.json"), JSON.writeValueAsString(root));
     }
 
-    /** Writes the request's MCP config (if any) to a temp file the CLI reads via {@code --mcp-config}. */
-    Path writeMcpConfig(AgentRunRequest request) {
+    /** The request's MCP config (if any), for the CLI's {@code --mcp-config}. */
+    static StagedFile mcpConfig(AgentRunRequest request) {
         if (request.mcpConfig() == null || request.mcpConfig().isBlank()) {
             return null;
         }
-        try {
-            Path file = Files.createTempFile("superagent-mcp-", ".json");
-            Files.writeString(file, request.mcpConfig(), StandardCharsets.UTF_8);
-            return file;
-        } catch (IOException e) {
-            log.warn("session {} could not write mcp config, continuing without it: {}",
-                    request.sessionId(), e.getMessage());
-            return null;
-        }
-    }
-
-    void deleteQuietly(Path file) {
-        if (file == null) {
-            return;
-        }
-        try {
-            Files.deleteIfExists(file);
-        } catch (IOException e) {
-            log.debug("could not delete temp file {}: {}", file, e.getMessage());
-        }
+        return StagedFile.text(Placeholders.run("mcp.json"), request.mcpConfig());
     }
 
     /** Logs stderr and keeps its last ~2 KB, to explain a run that exits without a result. */

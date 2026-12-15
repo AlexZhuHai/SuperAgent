@@ -26,11 +26,13 @@ import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
+import java.util.EnumSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -52,6 +54,9 @@ public class AutomationService {
     private static final Logger log = LoggerFactory.getLogger(AutomationService.class);
     private static final int RECENT_RUNS = 20;
     private static final int UPCOMING = 3;
+    private static final int UNFINISHED_SCAN = 200;
+    static final int MAX_PARALLEL_RUNS = 3;
+    private static final Set<TaskStatus> UNFINISHED = EnumSet.of(TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.WAITING);
     /** Automation runs have nobody to answer a confirmation, so the brief says so. */
     private static final String UNATTENDED_NOTE = "（这是由自动化触发的任务，执行时无人值守：不要停下来等待确认，"
             + "遇到不确定的地方请做出合理假设，并在最终总结中说明。）";
@@ -63,6 +68,7 @@ public class AutomationService {
     private final SettingsService settings;
     private final SecureRandom random = new SecureRandom();
     private final Object lock = new Object();
+    private com.superagent.core.audit.AuditRecorder audit; // null in tests: nothing to record
 
     public AutomationService(AutomationStore store, AutomationTasks tasks,
                              ProviderService providers, SettingsService settings) {
@@ -70,6 +76,17 @@ public class AutomationService {
         this.tasks = tasks;
         this.providers = providers;
         this.settings = settings;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setAudit(com.superagent.core.audit.AuditRecorder audit) {
+        this.audit = audit;
+    }
+
+    private void record(String actor, String action, String id, String name, String detail) {
+        if (audit != null && actor != null) {
+            audit.record(actor, action, "automation", id, name, detail);
+        }
     }
 
     /** The caller's own automations (an admin sees everyone's): prompts can hold anything, so reads are scoped too. */
@@ -103,6 +120,10 @@ public class AutomationService {
             a = a.withNextRun(nextRun(a, now));
             store.save(a);
             log.info("automation {} ({}, {}) created by {} via {}", a.id(), a.name(), a.type(), owner, source);
+            record(owner, "automation.create", a.id(), a.name(), "type=" + a.type() + "; source=" + source);
+            if (token != null) {
+                record(owner, "token.issue", a.id(), a.name(), "automation API token");
+            }
             return toDto(a, token);
         }
     }
@@ -127,6 +148,13 @@ public class AutomationService {
                     null, cur.lastRunAt(), cur.lastTaskId(), cur.createdAt(), now, spec.tier);
             a = a.withNextRun(nextRun(a, now));
             store.save(a);
+            if (cur.enabled() && !a.enabled()) {
+                stopUnfinishedRuns(a);
+            }
+            record(user, "automation.update", a.id(), a.name(), "type=" + a.type() + "; enabled=" + a.enabled());
+            if (token != null) {
+                record(user, "token.issue", a.id(), a.name(), "automation API token");
+            }
             return toDto(a, token);
         }
     }
@@ -141,14 +169,23 @@ public class AutomationService {
             Automation on = cur.withEnabled(enabled, null);
             Automation a = on.withNextRun(nextRun(on, now));
             store.save(a);
+            if (!enabled) {
+                stopUnfinishedRuns(a);
+            }
+            record(user, enabled ? "automation.enable" : "automation.disable", a.id(), a.name(),
+                    "enabled=" + enabled);
             return toDto(a, null);
         }
     }
 
     public void delete(String id, String user, boolean admin) {
         synchronized (lock) {
-            requireEditable(id, user, admin);
+            Automation a = requireEditable(id, user, admin);
             store.delete(id);
+            record(user, "automation.delete", a.id(), a.name(), "deleted");
+            if (a.apiTokenHash() != null) {
+                record(user, "token.revoke", a.id(), a.name(), "automation deleted");
+            }
         }
     }
 
@@ -194,6 +231,7 @@ public class AutomationService {
             String token = newToken();
             Automation a = cur.withApiTokenHash(hash(token));
             store.save(a);
+            record(user, "token.issue", a.id(), a.name(), "automation API token rotated");
             return toDto(a, token);
         }
     }
@@ -236,6 +274,9 @@ public class AutomationService {
         String skipped = null;
         if (a.overlap() == OverlapPolicy.SKIP && stillRunning(a.lastTaskId())) {
             skipped = "上一次运行尚未结束（重叠策略：跳过）";
+        } else if (a.overlap() == OverlapPolicy.PARALLEL && unfinishedRuns(a) >= MAX_PARALLEL_RUNS) {
+            // Parallel, but not without end: runs that can't finish (the machine asleep, a model down) mustn't pile up.
+            skipped = "已有 " + MAX_PARALLEL_RUNS + " 次运行还没结束（并行运行最多同时 " + MAX_PARALLEL_RUNS + " 次）";
         } else {
             try {
                 taskId = tasks.start(taskRequest(a, input, now), a.owner());
@@ -261,6 +302,29 @@ public class AutomationService {
                 + "\n\n" + UNATTENDED_NOTE;
         // The model is a stand-in: each run's task gets its model chosen for the job.
         return new CreateTaskRequest(title, brief, "automation", null, null, null, model, agentType, null, null);
+    }
+
+    /**
+     * Pausing means nothing more of it runs: runs it already started that are still queued or executing stop too,
+     * or a backlog of queued runs keeps going for hours after the switch is off.
+     */
+    private void stopUnfinishedRuns(Automation a) {
+        for (AutomationRun run : store.listRuns(a.id(), UNFINISHED_SCAN)) {
+            if (run.taskId() != null && tasks.status(run.taskId()).filter(UNFINISHED::contains).isPresent()) {
+                tasks.stop(run.taskId(), a.owner());
+            }
+        }
+    }
+
+    /** Runs of this automation whose task is still queued, running or waiting on its subtasks. */
+    private int unfinishedRuns(Automation a) {
+        int n = 0;
+        for (AutomationRun run : store.listRuns(a.id(), UNFINISHED_SCAN)) {
+            if (run.taskId() != null && tasks.status(run.taskId()).filter(UNFINISHED::contains).isPresent()) {
+                n++;
+            }
+        }
+        return n;
     }
 
     private boolean stillRunning(String taskId) {

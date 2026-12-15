@@ -1,61 +1,89 @@
 package com.superagent.task;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.superagent.core.task.TaskKind;
+import com.superagent.plugin.api.TaskKindPlugin;
 import com.superagent.runtime.mcp.McpToolException;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Component;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
+import java.util.stream.Collectors;
 
 /**
- * An agent creating a task must say which kind it is: coding runs three gated steps and costs far more, so it's
- * chosen on purpose, never by default. Shared by the tools that create tasks.
+ * How an agent says which kind of task it creates: the special kinds the plugins bring first, then a work type, and
+ * general only when nothing fits. Shared by the tools that create tasks.
  */
-public final class TaskKinds {
+@Component
+public class TaskKinds {
+
+    /** Kinds the core runs itself; every other kind comes from a plugin. */
+    static final String GENERAL = "general", WORKTYPE = "worktype";
+
+    /** For create_task's {@code work_type} field. */
+    public static final String WORK_TYPE_DESCRIPTION = "kind=worktype 时必填：工作类型的名字（worktype_list 列出的，如「写技术方案」）。"
+            + "任务按它的步骤执行，每一步带着它规定的规范，最后按它的验收标准检查。";
+
+    private final List<TaskKindPlugin> special;
+
+    @Autowired
+    public TaskKinds(List<TaskKindPlugin> harnesses) {
+        special = harnesses.stream().filter(h -> !GENERAL.equals(h.kind()) && !WORKTYPE.equals(h.kind())
+                && !h.description().isBlank()).toList();
+    }
+
+    /** No plugins: the core's own kinds only (tests). */
+    public static TaskKinds core() {
+        return new TaskKinds(List.of());
+    }
 
     /** For a tool's {@code kind} field. */
-    public static final String DESCRIPTION = "任务类型，必须五选一：coding = 在一个代码仓库里写或改代码（要给 repo）。平台在单独的工作区里按"
-            + "「需求 → 环境 → 规格（用户确认）→ 开发 → 验证（平台自己跑命令，失败自动修）→ 独立审查 → 交付」执行，做完合并回本地分支或开 PR；"
-            + "general = 其他所有工作（写文档、做 PPT、调研、整理资料、生成 skill 等），直接执行；"
-            + "complex = 大而复杂、能拆成多块同时做的研究或执行（多方面调研、批量处理、多份材料分头分析等）："
-            + "它先拆成子任务并行执行，全部完成后自动汇总出结论；"
-            + "subtitle = 把一段音频或视频做成字幕（原话转写，中英混说原样保留，不翻译）：说明里要给音频文件和参考资料（PPT 等）的文件 id，"
-            + "平台用全部听写模型同时听写、对齐投票，文字模型只校准有分歧的地方，检查字幕规范后交付 srt 和疑点清单；"
-            + "article = 写一篇长文（公众号文章、报告、技术文章、讲义）：说明里写清文体、读者、目的、目标字数和资料（文件 id、链接），"
-            + "平台按「需求 → 资料 → 提纲（用户确认）→ 初稿 → 平台核对 → 编辑/事实核查/读者独立评审 → 修改 → 交付」执行，"
-            + "交付 Markdown 终稿；文体用 genre 参数指定（技术调研、技术方案、公众号文章、通用长文，或公司自建的文体），不填按通用长文。拿不准就选 general";
-
-    /** For create_task's {@code genre} field (only for kind article). */
-    public static final String GENRE_DESCRIPTION = "写作任务（kind=article）的文体：文体包的名字，如 技术调研、技术方案、公众号文章、通用长文，或公司自己加的文体包。"
-            + "先用 article_genres 看公司有哪些；按内容选最合适的一个，用户在确认表里可以改；拿不准或不填就按「通用长文」。"
-            + "技术调研、技术方案类要读代码仓库，要同时给 repo。";
-
-    /** The genre the agent named for a writing task, or null. */
-    public static String genre(JsonNode args) {
-        String v = args.path("genre").asText("").strip();
-        return v.isEmpty() ? null : v;
+    public String description() {
+        List<String> first = special.stream().map(TaskKindPlugin::description).toList();
+        return "任务类型，按这个顺序选，选中就停：" + (first.isEmpty() ? "" : "① 特殊类型——" + String.join("；", first) + "。")
+                + "② worktype = 要做的事对得上某个工作类型（先用 worktype_list 看：写技术方案、写技术调研、写公众号文章、写长文，"
+                + "以及公司和用户自己整理的），平台按它规定的步骤和每一步的规范执行，同时要填 work_type；写文档、报告、文章都选它。"
+                + "③ general = 以上都对不上的其他工作，直接执行。";
     }
 
     /** The {@code kind} the agent passed, as a stored kind name; anything else is refused. */
-    public static String require(JsonNode args) {
+    public String require(JsonNode args) {
         String v = args.path("kind").asText("").strip().toLowerCase(Locale.ROOT);
-        if (v.equals("coding") || v.equals("general") || v.equals("complex") || v.equals("subtitle")
-                || v.equals("article")) {
+        if (v.equals(GENERAL) || v.equals(WORKTYPE) || special.stream().anyMatch(h -> h.kind().equals(v))) {
             return v;
         }
-        throw new McpToolException("kind 必须是 coding、general、complex、subtitle 或 article：写或改代码选 coding，能拆成多块同时做的大任务选 complex，"
-                + "把音频做成字幕选 subtitle，写一篇长文（公众号、报告、技术文章、讲义）选 article，其他工作选 general");
+        String kinds = special.stream().map(TaskKindPlugin::kind).collect(Collectors.joining("、"));
+        throw new McpToolException("kind 必须是 " + (kinds.isEmpty() ? "" : kinds + "、") + "worktype 或 general："
+                + "对得上特殊类型就用它，对得上某个工作类型选 worktype（并填 work_type），都对不上选 general。");
     }
 
-    public static String label(String stored) {
-        return switch (TaskKind.fromStorage(stored)) {
-            case CODING -> "编码";
-            case COMPLEX -> "复杂";
-            case SUBTITLE -> "字幕";
-            case ARTICLE -> "写作";
-            default -> "普通";
+    /** Whether a kind's tasks work on code: the platform treats their confirmations as the user's own. */
+    public boolean codes(String kind) {
+        String k = kind == null ? "" : kind.strip().toLowerCase(Locale.ROOT);
+        return special.stream().anyMatch(h -> h.kind().equals(k) && h.codes());
+    }
+
+    /** Whether a kind splits its work into subtasks (a plugin's SubtaskKind). */
+    public boolean splits(String kind) {
+        return kind != null && special.stream().anyMatch(h -> h.kind().equals(kind.strip().toLowerCase(Locale.ROOT))
+                && h instanceof com.superagent.plugin.api.SubtaskKind);
+    }
+
+    public String label(String stored) {
+        String k = stored == null ? GENERAL : stored.strip().toLowerCase(Locale.ROOT);
+        return switch (k) {
+            case WORKTYPE -> "工作类型";
+            default -> special.stream().filter(h -> h.kind().equals(k)).map(TaskKindPlugin::label).findFirst().orElse("普通");
         };
     }
 
-    private TaskKinds() {
+    /** What goes in the request's genre field: a work type task's work type, or null. */
+    public static String genre(JsonNode args) {
+        if (!WORKTYPE.equals(args.path("kind").asText("").strip().toLowerCase(Locale.ROOT))) {
+            return null;
+        }
+        String v = args.path("work_type").asText("").strip();
+        return v.isEmpty() ? null : v;
     }
 }

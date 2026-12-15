@@ -19,11 +19,13 @@ class SuperAgentChat implements AgentTurnCustomizer {
     private final SuperAgentService service;
     private final McpGrants grants;
     private final int teamLimit;
+    private final WaitingTasks waiting;
 
-    SuperAgentChat(SuperAgentService service, McpGrants grants,
+    SuperAgentChat(SuperAgentService service, McpGrants grants, WaitingTasks waiting,
                    @Value("${superagent.superagent.team-limit:6}") int teamLimit) {
         this.service = service;
         this.grants = grants;
+        this.waiting = waiting;
         this.teamLimit = Math.max(1, teamLimit);
     }
 
@@ -32,9 +34,16 @@ class SuperAgentChat implements AgentTurnCustomizer {
         return agent.isSuper();
     }
 
+    private List<com.superagent.plugin.api.TaskKindPlugin> kinds = List.of();
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setKinds(List<com.superagent.plugin.api.TaskKindPlugin> kinds) {
+        this.kinds = List.copyOf(kinds);
+    }
+
     @Override
     public String systemPrompt(Agent agent) {
-        return SuperAgentPrompts.chat(teamLimit);
+        return SuperAgentPrompts.chat(teamLimit, kinds);
     }
 
     @Override
@@ -49,10 +58,11 @@ class SuperAgentChat implements AgentTurnCustomizer {
     }
 
     @Override
-    public McpGrants.Grant openGrant(Agent agent, String user, ChatSession session, String messageId) {
-        // The SuperAgent is never shared: its turns always act for its owner.
+    public McpGrants.Grant openGrant(Agent agent, String user, ChatSession session, String messageId,
+                                     java.util.Set<String> tools) {
+        // The SuperAgent is never shared: its turns always act for its owner. Only the tools this message is about.
         return grants.available() ? grants.openSuper(agent.owner(), agent.id(), session.id(), messageId,
-                session.workspaceDir()) : null;
+                session.workspaceDir(), tools) : null;
     }
 
     @Override
@@ -64,8 +74,10 @@ class SuperAgentChat implements AgentTurnCustomizer {
             posts.forEach(p -> sb.append("- ").append(p.replace("\n", "\n  ")).append("\n"));
             sb.append("\n");
         }
-        sb.append(service.statusLines(agent.owner())).append("\n").append(SuperAgentPrompts.TURN_CHECK)
-                .append("\n## 用户说\n").append(userPrompt);
+        // What waits on the user, only when something does; where things stand is a tool call, not a paragraph on
+        // every message (a greeting shouldn't carry the plan, the team and the task list).
+        sb.append(waiting.section(service.workIds(agent.owner()), agent.owner()));
+        sb.append(SuperAgentPrompts.TURN_CHECK).append("\n## 用户说\n").append(userPrompt);
         return sb.toString();
     }
 }

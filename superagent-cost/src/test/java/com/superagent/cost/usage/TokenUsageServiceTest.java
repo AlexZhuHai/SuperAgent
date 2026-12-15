@@ -2,6 +2,7 @@ package com.superagent.cost.usage;
 
 import com.superagent.api.usage.UsageDtos;
 import com.superagent.core.agent.AgentStore;
+import com.superagent.core.gateway.GatewayReportMode;
 import com.superagent.core.usage.UsageContext;
 import com.superagent.core.usage.UsageRecord;
 import com.superagent.core.usage.UsageStore;
@@ -30,12 +31,40 @@ class TokenUsageServiceTest {
         @Override public UsageRecord latestChatTurn(String sessionId) { return null; }
         @Override public List<UsageRecord> forTask(String taskId) { return rows.stream().filter(r -> taskId.equals(r.taskId())).toList(); }
         @Override public List<UsageRecord> between(String user, Instant from, Instant to) {
-            return rows.stream().filter(r -> user == null || user.equals(r.user())).toList();
+            return rows.stream().filter(r -> user == null || user.equals(r.user()))
+                    .filter(r -> !r.at().isBefore(from) && r.at().isBefore(to)).toList();
         }
     };
     private final ModelPriceService prices = mock(ModelPriceService.class);
     private final com.superagent.core.task.TaskStore tasks = mock(com.superagent.core.task.TaskStore.class);
     private final TokenUsageService service = new TokenUsageService(store, prices, mock(AgentStore.class), mock(UserStore.class), tasks);
+
+    @Test
+    void aTurnWithoutUsageIsRecordedAsUnknownRatherThanFree() {
+        var context = new UsageContext("ada", UsageContext.SOURCE_TASK, "dev", "t1", null, "kimi");
+        service.recordMissing(context, "kimi-test", new com.superagent.core.usage.RunMeter.Stats(2, 1200, "ok"));
+        assertThat(rows).singleElement().satisfies(r -> {
+            assertThat(r.costUsd()).isNull();
+            assertThat(r.outcome()).isEqualTo("usage_missing");
+            assertThat(r.toolCalls()).isEqualTo(2);
+        });
+        assertThat(service.forTask("t1").total().costPartial()).isTrue();
+        assertThat(service.forTask("t1").total().costUsd()).isNull();
+    }
+
+    @Test
+    void tokensOfAModelWithoutAPriceAreMarkedUnpricedAndNeverZero() {
+        when(prices.price("no-price-model")).thenReturn(Optional.empty());
+        Double usd = service.record(new UsageContext("ada", UsageContext.SOURCE_TASK, null, "t9", null, "codex"),
+                "[{\"model\":\"no-price-model\",\"input\":10,\"cacheRead\":0,\"cacheWrite\":0,\"cacheWrite1h\":0,\"output\":5,\"reasoning\":0}]");
+        assertThat(usd).isNull();
+        assertThat(rows).singleElement().satisfies(r -> {
+            assertThat(r.costUsd()).isNull();
+            assertThat(r.unpriced()).isTrue();
+        });
+        assertThat(service.forTask("t9").rows()).singleElement().satisfies(r -> assertThat(r.unpriced()).isTrue());
+        assertThat(service.forTask("t9").total().costPartial()).isTrue();
+    }
 
     @Test
     void pricesLikeTheVendorAndAddsUpPerTaskAndPerPerson() {
@@ -90,6 +119,52 @@ class TokenUsageServiceTest {
         assertThat(bob.agentTotal().total()).isEqualTo(bob.total().total());
     }
 
+    /**
+     * On an employee's computer, on its CLI's own sign-in: the company's spend by default, priced like any other run;
+     * a company that says those accounts are the employees' own keeps their tokens and puts no money on them.
+     */
+    @Test
+    void qoderCreditsArePricedAtTheCompanysCreditPrice() {
+        String used = "[{\"model\":\"auto\",\"input\":0,\"cacheRead\":0,\"cacheWrite\":0,\"cacheWrite1h\":0,"
+                + "\"output\":0,\"reasoning\":0,\"credits\":3.6}]";
+        UsageContext run = new UsageContext("cy", UsageContext.SOURCE_CHAT, null, null, "s1", "qoder").onLocalAccount();
+        assertThat(service.record(run, used)).as("no price set: credits kept, no amount").isNull();
+
+        com.superagent.platform.settings.SettingsService settings = mock(com.superagent.platform.settings.SettingsService.class);
+        when(settings.cnyExchangeRate()).thenReturn(new java.math.BigDecimal("7.2"));
+        when(settings.qoderCreditPriceCny()).thenReturn(Optional.of(new java.math.BigDecimal("0.2")));
+        service.setSettings(settings);
+        assertThat(service.record(run, used)).as("3.6 credits × ¥0.2 = ¥0.72 = $0.1").isCloseTo(0.1, within(1e-9));
+        assertThat(rows).extracting(UsageRecord::credits).containsExactly(3.6, 3.6);
+        assertThat(rows).extracting(UsageRecord::model).containsOnly("auto");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void aRunOnAComputersOwnSignInIsTheCompanysUnlessItSaysOtherwise() {
+        when(prices.price("Qwen4-Max")).thenReturn(Optional.of(new ModelPriceService.Price(1, 5, null, null, "qwen")));
+        String used = "[{\"model\":\"Qwen4-Max\",\"input\":1000,\"cacheRead\":0,\"cacheWrite\":0,\"cacheWrite1h\":0,"
+                + "\"output\":200,\"reasoning\":0,\"cliCostUsd\":0.5}]";
+        UsageContext onTheirComputer = new UsageContext("cy", UsageContext.SOURCE_TASK, null, "t9", null, "qoder").onLocalAccount();
+
+        Double usd = service.record(onTheirComputer, used);
+        assertThat(usd).as("tokens × price, not the CLI's own figure").isCloseTo(0.002, org.assertj.core.data.Offset.offset(1e-9));
+        assertThat(service.summary("cy", Instant.EPOCH, Instant.now(), ZoneOffset.UTC).localAccountTotal().total()).isZero();
+
+        org.springframework.beans.factory.ObjectProvider<com.superagent.core.usage.OwnAccountBilling> theirs =
+                mock(org.springframework.beans.factory.ObjectProvider.class);
+        when(theirs.getIfAvailable()).thenReturn(() -> false);
+        service.setOwnAccountBilling(theirs);
+        assertThat(service.record(new UsageContext("cy", UsageContext.SOURCE_TASK, null, "t10", null, "qoder").onLocalAccount(), used)).isNull();
+        UsageDtos.Summary cy = service.summary("cy", Instant.EPOCH, Instant.now(), ZoneOffset.UTC);
+        assertThat(cy.localAccountTotal().total()).isEqualTo(1200);
+        assertThat(cy.localAccountTotal().costUsd()).isNull();
+        assertThat(service.forTask("t10").rows()).singleElement().satisfies(r -> {
+            assertThat(r.costUsd()).isNull();
+            assertThat(r.cliCostUsd()).isNull();
+        });
+    }
+
     @Test
     void aComplexTasksCostIncludesItsSubtasks() {
         List<com.superagent.core.task.TaskLink> links = List.of(
@@ -111,6 +186,64 @@ class TokenUsageServiceTest {
         // On the usage page the subtasks show under their complex task, not as tasks of their own.
         assertThat(service.summary("ada", Instant.EPOCH, Instant.now(), ZoneOffset.UTC).tasks())
                 .singleElement().satisfies(t -> assertThat(t.key()).isEqualTo("main"));
+    }
+
+    @Test
+    void shadowGatewayRowsDoNotInflateSummaryOrCsv() {
+        Instant at = Instant.parse("2026-11-15T12:00:00Z");
+        String runId = "run-shared-1";
+        rows.add(new UsageRecord("cli1", at, "ada", UsageContext.SOURCE_CHAT, "dev", null, "chat-session-1",
+                "deepseek", "cli-model", 600, 0, 0, 0, 0, 0, 0, null, null, null, null, null, 0, 0, 0, null, runId));
+        rows.add(new UsageRecord("g1", at, "ada", UsageContext.SOURCE_GATEWAY, null, null, null, "deepseek",
+                "deepseek-chat", 600, 0, 0, 0, 0, 0, 0, null, null, null, null, null, 0, 0, 0, null, runId));
+        // Saved GATEWAY_PRIMARY must not change product totals after the ledger split.
+        service.setGatewayReportForTest(() -> GatewayReportMode.GATEWAY_PRIMARY);
+
+        UsageDtos.Summary s = service.summary("ada", Instant.EPOCH, Instant.now(), ZoneOffset.UTC);
+        assertThat(s.reportMode()).isEqualTo("LEGACY");
+        assertThat(s.total().total()).isEqualTo(600);
+        assertThat(service.exportCsv("ada", Instant.EPOCH, Instant.now(), ZoneOffset.UTC))
+                .contains("cli-model")
+                .doesNotContain("gateway");
+        // Raw store still holds both sources for reconciliation.
+        assertThat(store.between("ada", Instant.EPOCH, Instant.now())).hasSize(2);
+    }
+
+    @Test
+    void shadowMismatchKeepsCliTotalAndBothRowsInStore() {
+        Instant at = Instant.parse("2026-11-15T12:00:00Z");
+        String runId = "run-diff";
+        rows.add(new UsageRecord("cli1", at, "ada", UsageContext.SOURCE_CHAT, "dev", null, "s",
+                "deepseek", "cli-model", 600, 0, 0, 0, 0, 0, 0, null, null, null, null, null, 0, 0, 0, null, runId));
+        rows.add(new UsageRecord("g1", at, "ada", UsageContext.SOURCE_GATEWAY, null, null, null, "deepseek",
+                "deepseek-chat", 590, 0, 0, 0, 0, 0, 0, null, null, null, null, null, 0, 0, 0, null, runId));
+
+        assertThat(service.summary("ada", Instant.EPOCH, Instant.now(), ZoneOffset.UTC).total().total()).isEqualTo(600);
+        long shadow = store.between("ada", Instant.EPOCH, Instant.now()).stream()
+                .filter(r -> UsageContext.SOURCE_GATEWAY.equals(r.source())).mapToLong(UsageRecord::total).sum();
+        assertThat(shadow).isEqualTo(590);
+    }
+
+    @Test
+    void historicalCliWithoutRunIdStillCounts() {
+        rows.add(new UsageRecord("hist", Instant.parse("2026-11-01T10:00:00Z"), "ada", UsageContext.SOURCE_CHAT,
+                "dev", null, "old-session", "deepseek", "deepseek-chat", 10, 0, 0, 0, 0, 0, 0, null, null));
+        rows.add(new UsageRecord("g1", Instant.parse("2026-11-15T12:00:00Z"), "ada", UsageContext.SOURCE_GATEWAY,
+                null, null, null, "deepseek", "deepseek-chat", 42, 0, 0, 0, 0, 0, 0, null, null, null, null, null,
+                0, 0, 0, null, "gw-turn"));
+
+        assertThat(service.summary("ada", Instant.EPOCH, Instant.now(), ZoneOffset.UTC).total().total()).isEqualTo(10);
+    }
+
+    @Test
+    void legacySummaryIgnoresGatewaySourceRows() {
+        rows.add(new UsageRecord("g1", Instant.now(), "ada", UsageContext.SOURCE_GATEWAY, null, null, null, "deepseek",
+                "m", 100, 0, 0, 0, 0, 0, 0, null, null, null, null, null, 0, 0, 0, null, "t"));
+        service.record(new UsageContext("ada", UsageContext.SOURCE_CHAT, null, null, "s", "deepseek"),
+                "[{\"model\":\"cli\",\"input\":7,\"cacheRead\":0,\"cacheWrite\":0,\"cacheWrite1h\":0,\"output\":0,\"reasoning\":0}]");
+        UsageDtos.Summary s = service.summary("ada", Instant.EPOCH, Instant.now(), ZoneOffset.UTC);
+        assertThat(s.reportMode()).isEqualTo("LEGACY");
+        assertThat(s.total().total()).isEqualTo(7);
     }
 
     @Test
@@ -183,10 +316,10 @@ class TokenUsageServiceTest {
     void personalUsageHidesNamesForProjectsViewerLeft() {
         when(prices.price("m")).thenReturn(Optional.of(new ModelPriceService.Price(1, 1, null, null, "x")));
         Instant now = Instant.now();
-        rows.add(new UsageRecord("r1", now, "ada", "task", null, "t1", "p-left", null, "claude", "m",
-                100, 0, 0, 0, 0, 0, 0, 0.1, null));
-        rows.add(new UsageRecord("r2", now, "ada", "chat", "dev", null, "p-still", null, "claude", "m",
-                200, 0, 0, 0, 0, 0, 0, 0.2, null));
+        rows.add(new UsageRecord("r1", now, "ada", "task", null, "t1", null, "claude", "m",
+                100, 0, 0, 0, 0, 0, 0, 0.1, null, null, "p-left", null, 0, 0, 0, null));
+        rows.add(new UsageRecord("r2", now, "ada", "chat", "dev", null, null, "claude", "m",
+                200, 0, 0, 0, 0, 0, 0, 0.2, null, null, "p-still", null, 0, 0, 0, null));
 
         com.superagent.core.project.ProjectAccess access = mock(com.superagent.core.project.ProjectAccess.class);
         when(access.projectsOf("ada")).thenReturn(List.of(
@@ -215,8 +348,8 @@ class TokenUsageServiceTest {
     @Test
     void personalUsageDoesNotFallBackToCompanyProjectStoreWithoutAccess() {
         Instant now = Instant.now();
-        rows.add(new UsageRecord("r1", now, "ada", "task", null, "t1", "p1", null, "claude", "m",
-                100, 0, 0, 0, 0, 0, 0, 0.1, null));
+        rows.add(new UsageRecord("r1", now, "ada", "task", null, "t1", null, "claude", "m",
+                100, 0, 0, 0, 0, 0, 0, 0.1, null, null, "p1", null, 0, 0, 0, null));
         // No ProjectAccess: personal view must not read ProjectStore.list() for live names.
         com.superagent.core.project.ProjectStore projectStore = mock(com.superagent.core.project.ProjectStore.class);
         when(projectStore.list()).thenReturn(List.of(
@@ -229,4 +362,42 @@ class TokenUsageServiceTest {
                 .extracting(UsageDtos.Total::label).isEqualTo("");
         org.mockito.Mockito.verify(projectStore, org.mockito.Mockito.never()).list();
     }
+
+    @Test
+    void showsAmountsInTheCompanysCurrencyAndFallsBackToUsdWhenItCannotBeRead() {
+        when(prices.price("m")).thenReturn(Optional.of(new ModelPriceService.Price(1, 1, null, null, "x")));
+        service.record(new UsageContext("ada", UsageContext.SOURCE_TASK, "dev", "t1", null, "claude"),
+                "[{\"model\":\"m\",\"input\":1000000,\"cacheRead\":0,\"cacheWrite\":0,\"cacheWrite1h\":0,\"output\":0,\"reasoning\":0}]");
+        assertThat(service.forTask("t1").total().displayAmount()).isCloseTo(1.0, within(1e-9)); // no settings: USD
+
+        com.superagent.platform.settings.SettingsService settings = mock(com.superagent.platform.settings.SettingsService.class);
+        when(settings.displayCurrency()).thenReturn("CNY");
+        when(settings.cnyExchangeRate()).thenReturn(new java.math.BigDecimal("7.2"));
+        service.setSettings(settings);
+        UsageDtos.Task task = service.forTask("t1");
+        assertThat(task.displayCurrency()).isEqualTo("CNY");
+        assertThat(task.total().costUsd()).isCloseTo(1.0, within(1e-9)); // kept in USD
+        assertThat(task.total().displayAmount()).isCloseTo(7.2, within(1e-9));
+        assertThat(task.byModel().get(0).displayAmount()).isCloseTo(7.2, within(1e-9));
+
+        when(settings.displayCurrency()).thenThrow(new IllegalStateException("no company"));
+        assertThat(service.forTask("t1")).satisfies(t -> {
+            assertThat(t.displayCurrency()).isEqualTo("USD");
+            assertThat(t.total().displayAmount()).isCloseTo(1.0, within(1e-9));
+        });
+    }
+    @Test
+    void historicalUnpricedAliasGetsAReferenceEstimateWithoutChangingStoredSpend() {
+        String alias = "MaaS_Cl_Opus_5.5_20260922_ULT";
+        when(prices.price(alias)).thenReturn(Optional.empty());
+        service.record(new UsageContext("ada", UsageContext.SOURCE_TASK, "dev", "t1", null, "claude"),
+                "[{\"model\":\"" + alias + "\",\"input\":1000000,\"cacheRead\":0,\"cacheWrite\":0,\"cacheWrite1h\":0,\"output\":0,\"reasoning\":0}]");
+        assertThat(rows.get(0).costUsd()).isNull();
+        when(prices.price(alias)).thenReturn(Optional.of(new ModelPriceService.Price(4, 20, null, null, "reference:claude-opus-5-5")));
+        var shown = service.forTask("t1");
+        assertThat(shown.total().costUsd()).isEqualTo(4.0);
+        assertThat(shown.rows().get(0).priceReference()).isEqualTo("claude-opus-5-5");
+        assertThat(rows.get(0).costUsd()).isNull();
+    }
+
 }

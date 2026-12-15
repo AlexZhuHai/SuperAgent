@@ -3,6 +3,7 @@ package com.superagent.task;
 import com.superagent.api.chat.ImageUploadDto;
 import com.superagent.api.task.CreateTaskRequest;
 import com.superagent.api.task.TaskDetailDto;
+import com.superagent.api.task.TaskCardDto;
 import com.superagent.api.task.TaskDto;
 import com.superagent.api.task.TaskPageDto;
 import com.superagent.core.chat.AgentEvent;
@@ -11,6 +12,7 @@ import com.superagent.core.chat.AgentEventType;
 import com.superagent.core.chat.AgentRunRequest;
 import com.superagent.core.chat.AgentRunner;
 import com.superagent.core.chat.AgentType;
+import com.superagent.platform.provider.CredentialService;
 import com.superagent.core.chat.Cancellation;
 import com.superagent.core.chat.ChatMessage;
 import com.superagent.core.chat.ChatSession;
@@ -33,6 +35,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -126,8 +129,10 @@ class TaskServiceTest {
     }
 
     private TaskService service(AgentRunner runner, InMemoryTaskStore tasks, InMemoryTaskPhaseStore phases, int maxParallel) {
-        return new TaskService(tasks, phases, new InMemoryTaskRunStateStore(), new InMemoryRunStore(), List.of(runner), IMAGES,
+        TaskService service = new TaskService(tasks, phases, new InMemoryTaskRunStateStore(), new InMemoryRunStore(), List.of(runner), IMAGES,
                 System.getProperty("java.io.tmpdir") + "/sa-test-" + UUID.randomUUID(), "", "", false, maxParallel, "tester", null, null, null, null, null);
+        service.setSubtaskKinds(List.of(new com.superagent.task.plugin.DemoSplit())); // a plugin kind that splits its work
+        return service;
     }
 
     private static final class InMemoryTaskRunStateStore implements TaskRunStateStore {
@@ -143,54 +148,52 @@ class TaskServiceTest {
     }
 
     @Test
-    void aCodingTaskRunsThroughItsHarnessWorkingApartAndWaitingOnTheUser(@org.junit.jupiter.api.io.TempDir java.nio.file.Path tmp)
-            throws Exception {
-        java.nio.file.Path repo = java.nio.file.Files.createDirectories(tmp.resolve("app"));
-        for (String[] cmd : new String[][]{{"git", "init", "-q", "-b", "main"},
-                {"git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"}}) {
-            Process p = new ProcessBuilder(cmd).directory(repo.toFile()).redirectErrorStream(true)
-                    .redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
-            p.getOutputStream().close();
-            assertThat(p.waitFor()).isZero();
-        }
-        List<String> cwds = Collections.synchronizedList(new ArrayList<>());
-        String spec = "## 目标\n加文件\n## 不做\n无\n## 验收标准\n1. 有 x.txt\n## 验证命令\n```\ntest -f x.txt\n```\n";
-        AgentRunner runner = new AgentRunner() {
-            @Override public AgentType type() { return AgentType.CLAUDE; }
-            @Override public void run(AgentRunRequest req, AgentEventSink sink, Cancellation c) {
-                cwds.add(req.workspaceDir());
-                sink.emit(new AgentEvent(req.sessionId(), null, 0, AgentEventType.RESULT, spec, Instant.now()));
-            }
-        };
+    void aPluginsFlowIsChosenByWhatItClaimsCheckedBeforeCreationAndRunsWithItsOwnStateAndSettings() {
         InMemoryTaskStore tasks = new InMemoryTaskStore();
-        TaskService service = service(runner, tasks);
-        service.setHarnesses(List.of(new com.superagent.task.harness.coding.CodingHarness(60)));
+        TaskService service = service(new FakeRunner(() -> "done."), tasks);
+        service.setHarnesses(List.of(new com.superagent.task.plugin.DemoFlow()));
         java.util.Map<String, String> saved = new java.util.HashMap<>();
-        com.superagent.platform.settings.SettingsService settings = new com.superagent.platform.settings.SettingsService(
-                new com.superagent.core.settings.SystemSettingStore() {
-                    @Override public java.util.Map<String, String> all() { return saved; }
-                    @Override public void put(String key, String value) { saved.put(key, value); }
-                }, null);
-        settings.update(new com.superagent.api.settings.SystemSettingsDto(null, null, null, null, null, null, null, null,
-                null, List.of(tmp.toString()))); // local projects are allowed only under the admin's directories
-        service.setSettings(settings);
+        com.superagent.core.settings.SystemSettingStore store = new com.superagent.core.settings.SystemSettingStore() {
+            @Override public java.util.Map<String, String> all() { return saved; }
+            @Override public void put(String key, String value) { if (value == null) saved.remove(key); else saved.put(key, value); }
+        };
+        PluginSettings settings = new PluginSettings(store, List.of(new com.superagent.task.plugin.DemoFlow()));
+        service.setPluginSettings(settings);
+        store.put("task.demo.rounds", "2"); // kept under the key it had before kinds were plugins
+        assertThat(settings.value("demo", "rounds")).isEqualTo("2");
+        settings.save("demo", java.util.Map.of("rounds", "3"));
+        assertThat(settings.value("demo", "rounds")).isEqualTo("3");
+        assertThatThrownBy(() -> settings.save("demo", java.util.Map.of("rounds", "9"))).hasMessageContaining("1 到 5");
 
-        String id = service.create(new CreateTaskRequest("加 x.txt", "加一个文件", null, repo.toString(), null, null, null,
-                null, "coding")).id();
+        // No kind named: the plugin that claims what was given takes it; one it refuses is never created.
+        assertThatThrownBy(() -> service.create(new CreateTaskRequest("x", "做", null, "bad", null, null, null, null, null)))
+                .hasMessageContaining("没有这个仓库");
+        String id = service.create(new CreateTaskRequest("x", "做", null, "/code/app", null, null, null, null, null)).id();
+        assertThat(tasks.findTask(id).orElseThrow().flow()).isEqualTo("demo");
         awaitStatus(tasks, id, "NEEDS_CONFIRMATION");
         TaskDetailDto d = service.detail(id, "tester");
-        assertThat(d.harness().steps()).extracting(com.superagent.api.task.HarnessDto.Step::status)
-                .containsExactly("done", "done", "waiting", "pending", "pending", "pending", "pending", "pending");
-        assertThat(d.harness().verifyCommands()).containsExactly("test -f x.txt");
-        assertThat(cwds).singleElement().isEqualTo(d.harness().workspace().dir()); // the agent ran in the task's own worktree
-        assertThat(d.harness().workspace().dir()).isNotEqualTo(repo.toString());
-        assertThat(tasks.findTask(id).orElseThrow().workspaceDir()).isNotEqualTo(d.harness().workspace().dir()); // never pooled
+        assertThat(d.harness().extra()).containsEntry("where", "/code/app"); // its own record, through its own view
+        assertThat(service.harnessPart(id, "tester", "diff", "a.txt")).isEqualTo("diff of a.txt");
 
-        service.sendMessage(id, "tester", "确认"); // approves the spec: development starts
-        await().pollInSameThread().atMost(Duration.ofSeconds(10)).until(() -> service.detail(id, "tester").harness().steps().get(3).status()
-                .equals("waiting")); // the scripted agent changed nothing: the harness says so instead of passing it
-        assertThat(service.detail(id, "tester").harness().specApproved()).isTrue();
-        assertThat(cwds).hasSize(2).allMatch(c -> c.equals(cwds.get(0)));
+        service.sendMessage(id, "tester", "继续");
+        awaitStatus(tasks, id, "DONE");
+        assertThat(service.detail(id, "tester").harness().steps()).extracting(com.superagent.api.task.HarnessDto.Step::status)
+                .containsExactly("done", "done");
+        assertThat(service.lastAnswer(id)).contains("轮数 3");
+        assertThat(service.styleGuidePrompt(tasks.findTask(id).orElseThrow())).isNull(); // it said it doesn't write for people
+    }
+
+    @Test
+    void codingTaskWithoutBriefOrRequirementIsRejectedAtCreation() {
+        InMemoryTaskStore tasks = new InMemoryTaskStore();
+        TaskService service = service(new FakeRunner(() -> "done."), tasks);
+        service.setHarnesses(List.of(new com.superagent.task.plugin.DemoFlow() {
+            @Override public String kind() { return "coding"; }
+            @Override public boolean codes() { return true; } // a kind whose tasks work on code
+        }));
+        assertThatThrownBy(() -> service.create(new CreateTaskRequest("只填标题", " ", null,
+                "my-repo", "main", null, null, null, "coding")))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("需要说明要做什么");
     }
 
     private static CreateTaskRequest coding(String title) {
@@ -217,6 +220,123 @@ class TaskServiceTest {
     }
 
     @Test
+    void legacyNotesWithTheSentinelNumberDoNotStopPolling() {
+        InMemoryTaskStore tasks = new InMemoryTaskStore();
+        InMemoryRunStore runs = new InMemoryRunStore();
+        TaskService service = new TaskService(tasks, new InMemoryTaskPhaseStore(), new InMemoryTaskRunStateStore(), runs,
+                List.of(new FakeRunner(() -> "done.")), IMAGES,
+                System.getProperty("java.io.tmpdir") + "/sa-test-" + UUID.randomUUID(), "", "", false, 50, "tester",
+                null, null, null, null, null);
+        String id = service.create(brief("Build widget")).id();
+        await().atMost(Duration.ofSeconds(15)).until(() ->
+                tasks.findTask(id).map(t -> t.status().name()).orElse("").equals("DONE"));
+
+        // Rows written before notes got a real number: the sentinel is beyond JavaScript's integer range, so the
+        // page sends it back imprecisely. The timestamp still moves the cursor past it.
+        Instant noteAt = Instant.now().plusSeconds(1);
+        runs.appendEvent(new AgentEvent(id, null, Long.MAX_VALUE, AgentEventType.SYSTEM, "old note", noteAt));
+        runs.appendEvent(new AgentEvent(id, null, 10, AgentEventType.TEXT, "later", noteAt.plusMillis(1000)));
+
+        var after = service.eventsFrom(id, "tester", noteAt, Long.MAX_VALUE, 200);
+        assertThat(after).extracting(com.superagent.api.task.TaskEventDto::seq).containsExactly(10L);
+    }
+
+    @Test
+    void runLogKeepsTextBlocksNotTokenDeltasAndCutsHugeToolOutput() {
+        InMemoryTaskStore tasks = new InMemoryTaskStore();
+        String big = "x".repeat(20_000);
+        AgentRunner runner = new AgentRunner() {
+            @Override public AgentType type() { return AgentType.CLAUDE; }
+            @Override public void run(AgentRunRequest req, AgentEventSink sink, Cancellation c) {
+                long seq = 0;
+                sink.emit(new AgentEvent(req.sessionId(), null, seq++, AgentEventType.THINKING,
+                        "considering this and that", Instant.now()));
+                for (int i = 0; i < 50; i++) {
+                    sink.emit(new AgentEvent(req.sessionId(), null, seq++, AgentEventType.TEXT, "字", Instant.now()));
+                }
+                // A platform note arrives without a number of its own; it must not end the page's live view.
+                sink.emit(new AgentEvent(req.sessionId(), null, Long.MAX_VALUE, AgentEventType.SYSTEM,
+                        "── 开发 ──", Instant.now()));
+                sink.emit(new AgentEvent(req.sessionId(), null, seq++, AgentEventType.TOOL_USE, "Read", Instant.now()));
+                sink.emit(new AgentEvent(req.sessionId(), null, seq++, AgentEventType.TOOL_RESULT, big, Instant.now()));
+                sink.emit(new AgentEvent(req.sessionId(), null, seq, AgentEventType.RESULT, "完成", Instant.now()));
+            }
+        };
+        TaskService service = service(runner, tasks);
+        String id = service.create(brief("Build widget")).id();
+        await().atMost(Duration.ofSeconds(15)).until(() ->
+                tasks.findTask(id).map(t -> t.status().name()).orElse("").equals("DONE"));
+
+        var events = service.detail(id, "tester").events();
+        // Thinking is not stored; a run of text pieces becomes one block per turn, not fifty rows.
+        assertThat(events).noneMatch(e -> "thinking".equals(e.type()));
+        // The step note got a real number instead of the sentinel that used to freeze polling.
+        assertThat(events).noneMatch(e -> e.seq() == Long.MAX_VALUE);
+        assertThat(events).anyMatch(e -> "system".equals(e.type()) && e.payload().contains("开发"));
+        var texts = events.stream().filter(e -> "text".equals(e.type())).toList();
+        assertThat(texts).isNotEmpty();
+        assertThat(texts).allSatisfy(e -> assertThat(e.payload().length()).isGreaterThan(1));
+        assertThat(texts.size()).isLessThan(10);
+        // A huge tool output is kept as its ends, with how much was left out.
+        var results = events.stream().filter(e -> "tool_result".equals(e.type())).toList();
+        assertThat(results).isNotEmpty();
+        assertThat(results).allSatisfy(e -> {
+            assertThat(e.payload()).contains("已省略");
+            assertThat(e.payload().length()).isLessThan(big.length());
+        });
+        assertThat(events).anyMatch(e -> "result".equals(e.type()) && "完成".equals(e.payload()));
+    }
+
+    @Test
+    void eventPollsReadOnlyTheNewPageAndTheOneBeforeIt() {
+        InMemoryTaskStore tasks = new InMemoryTaskStore();
+        InMemoryRunStore runs = new InMemoryRunStore();
+        TaskService service = new TaskService(tasks, new InMemoryTaskPhaseStore(), new InMemoryTaskRunStateStore(), runs,
+                List.of(new FakeRunner(() -> "done.")), IMAGES,
+                System.getProperty("java.io.tmpdir") + "/sa-test-" + UUID.randomUUID(), "", "", false, 50, "tester",
+                null, null, null, null, null);
+        String id = service.create(brief("Build widget")).id();
+        await().atMost(Duration.ofSeconds(5)).until(() ->
+                tasks.findTask(id).map(t -> t.status().name()).orElse("").equals("DONE"));
+        for (int i = 3; i < 10; i++) {
+            runs.appendEvent(new AgentEvent(id, null, i, AgentEventType.TEXT, "part " + i, Instant.now()));
+        }
+
+        // Polling asks for what came after the newest event; the detail asks for the newest page and reports the total.
+        assertThat(service.eventsFrom(id, "tester", 5, 3))
+                .extracting(com.superagent.api.task.TaskEventDto::seq).containsExactly(6L, 7L, 8L);
+        assertThat(service.eventsFrom(id, "tester", 9, 200)).isEmpty();
+        assertThat(service.eventsBefore(id, "tester", 5, 2))
+                .extracting(com.superagent.api.task.TaskEventDto::seq).containsExactly(3L, 4L);
+        TaskDetailDto detail = service.detail(id, "tester");
+        assertThat(detail.eventsTotal()).isEqualTo(10);
+        assertThat(detail.events()).hasSize(10);
+    }
+
+    @Test
+    void aStreamedAnswerWithAnEmptyResultIsNotLost() {
+        InMemoryTaskStore tasks = new InMemoryTaskStore();
+        AgentRunner runner = new AgentRunner() {
+            @Override public AgentType type() { return AgentType.CLAUDE; }
+            @Override public void run(AgentRunRequest req, AgentEventSink sink, Cancellation c) {
+                // The CLI sometimes streams the answer and ends with an empty RESULT (seen at a delivery stop).
+                sink.emit(new AgentEvent(req.sessionId(), null, 0, AgentEventType.TEXT,
+                        "好的。\n\nACTION: MERGE dev-9", Instant.now()));
+                sink.emit(new AgentEvent(req.sessionId(), null, 1, AgentEventType.RESULT, "", Instant.now()));
+            }
+        };
+        TaskService service = service(runner, tasks);
+
+        String id = service.create(brief("Build widget")).id();
+        await().atMost(Duration.ofSeconds(5)).until(() ->
+                tasks.findTask(id).map(t -> t.status().name()).orElse("").equals("DONE"));
+
+        TaskDetailDto detail = service.detail(id, "tester");
+        assertThat(detail.messages()).anyMatch(m -> m.role().equals("assistant")
+                && m.content() != null && m.content().contains("ACTION: MERGE dev-9"));
+    }
+
+    @Test
     void pausesForConfirmationThenResumesToDone() {
         InMemoryTaskStore tasks = new InMemoryTaskStore();
         AtomicInteger turn = new AtomicInteger();
@@ -234,6 +354,96 @@ class TaskServiceTest {
                 tasks.findTask(id).map(t -> t.status().name()).orElse("").equals("DONE"));
 
         assertThat(tasks.findTask(id).orElseThrow().progress()).isEqualTo(100);
+    }
+
+    @Test
+    void anAnswerNamesTheQuestionItAnswersAndCountsOnce() {
+        InMemoryTaskStore tasks = new InMemoryTaskStore();
+        AtomicInteger turn = new AtomicInteger();
+        TaskService service = service(new FakeRunner(() ->
+                turn.getAndIncrement() == 0 ? "NEEDS_CONFIRMATION: 用哪个数据库？" : "已完成。"), tasks);
+        String id = service.create(brief("Ambiguous task")).id();
+        awaitStatus(tasks, id, "NEEDS_CONFIRMATION");
+
+        var card = service.cards(List.of(id, "gone"), "tester").get(0);
+        assertThat(card.mine()).isTrue();
+        assertThat(card.question().text()).isEqualTo("用哪个数据库？");
+        assertThat(service.cards(List.of(id), "someone")).isEmpty(); // not theirs, and in no project of theirs
+        assertThatThrownBy(() -> service.reply(id, "someone", card.question().id(), "MySQL", List.of(), List.of()))
+                .isInstanceOf(TaskNotFoundException.class);
+        assertThatThrownBy(() -> service.reply(id, "tester", "an-older-question", "MySQL", List.of(), List.of()))
+                .isInstanceOf(TaskQuestionChangedException.class).hasMessageContaining("已经更新");
+
+        service.reply(id, "tester", card.question().id(), "用 MySQL", List.of(), List.of());
+        assertThatThrownBy(() -> service.reply(id, "tester", card.question().id(), "用 Postgres", List.of(), List.of()))
+                .isInstanceOf(TaskQuestionChangedException.class).hasMessageContaining("已经回复过");
+        awaitStatus(tasks, id, "DONE");
+        assertThat(service.cards(List.of(id), "tester").get(0).question()).isNull();
+    }
+
+    @Test
+    void aFailedStepAlreadyRetriedOnceAsksForNewInformationInsteadOfTheSameReplyAgain() {
+        assertThat(com.superagent.task.TaskService.bareRetry("继续")).isTrue();
+        assertThat(com.superagent.task.TaskService.bareRetry("Confirmed. Go ahead as you proposed.")).isTrue();
+        assertThat(com.superagent.task.TaskService.bareRetry("确认，按你的方案继续执行。")).isTrue();
+        assertThat(com.superagent.task.TaskService.bareRetry("写入权限已恢复，继续")).isFalse();
+
+        InMemoryTaskStore tasks = new InMemoryTaskStore();
+        InMemoryTaskPhaseStore phases = new InMemoryTaskPhaseStore();
+        TaskService service = service(new FakeRunner(() -> "done"), tasks, phases, 1);
+        String id = service.create(brief("Fails the same way twice")).id();
+        awaitStatus(tasks, id, "DONE");
+
+        com.superagent.plugin.api.HarnessState st = new com.superagent.plugin.api.HarnessState();
+        com.superagent.plugin.api.HarnessState.Step step = new com.superagent.plugin.api.HarnessState.Step("develop", "开发");
+        step.status = com.superagent.plugin.api.HarnessState.Status.FAILED;
+        step.note = "开发这一步没有改任何文件";
+        step.failedNote = step.note;
+        step.failedRetries = 1; // it already went round once with the same reply
+        st.steps = new ArrayList<>(List.of(step));
+        phases.save(id, st.toJson());
+        tasks.save(tasks.findTask(id).orElseThrow().withStatus(com.superagent.core.task.TaskStatus.ERROR));
+
+        assertThatThrownBy(() -> service.sendMessage(id, "tester", "继续"))
+                .isInstanceOf(com.superagent.core.error.ConflictException.class)
+                .hasMessageContaining("失败原因没变", "同样的回复不会再一次跑");
+        // The card says so too instead of offering the same "继续" again.
+        TaskCardDto.Question q = TaskQuestions.of(tasks.findTask(id).orElseThrow(), st, List::of, true);
+        assertThat(q.text()).contains("不会再跑一遍").doesNotContain("回复「继续」");
+    }
+
+    @Test
+    void aTaskWaitingForAnAnswerCanBeStopped() {
+        InMemoryTaskStore tasks = new InMemoryTaskStore();
+        TaskService service = service(new FakeRunner(() -> "NEEDS_CONFIRMATION: 用哪个数据库？"), tasks);
+        String id = service.create(brief("Ambiguous task")).id();
+        awaitStatus(tasks, id, "NEEDS_CONFIRMATION");
+
+        service.stop(id, "tester");
+
+        assertThat(tasks.findTask(id).orElseThrow().status().name()).isEqualTo("STOPPED");
+        assertThat(service.cards(List.of(id), "tester").get(0).question()).isNull(); // nothing left to answer
+    }
+
+    @Test
+    void superAgentSeesWhatAWaitingTaskAsksAndAnswersItOnceInTheOwnersPlace() {
+        InMemoryTaskStore tasks = new InMemoryTaskStore();
+        AtomicInteger turn = new AtomicInteger();
+        TaskService service = service(new FakeRunner(() ->
+                turn.getAndIncrement() == 0 ? "NEEDS_CONFIRMATION: 用哪个数据库？" : "已完成。"), tasks);
+        String id = service.create(brief("Ambiguous task")).id();
+        awaitStatus(tasks, id, "NEEDS_CONFIRMATION");
+
+        var waiting = service.waitingTasks().stream().filter(w -> w.task().id().equals(id)).findFirst().orElseThrow();
+        assertThat(waiting.kind()).isEqualTo(com.superagent.core.advancement.WaitKind.QUESTION); // a plain task's question
+        assertThat(waiting.question().text()).isEqualTo("用哪个数据库？");
+        assertThat(service.retryStronger(id, "tester", waiting.question().id(), "继续", "x")).isFalse(); // no flow to send round
+
+        service.answerFor(id, "tester", waiting.question().id(), "用 MySQL", "SuperAgent 替你回答了");
+        assertThatThrownBy(() -> service.answerFor(id, "tester", waiting.question().id(), "用 MySQL", "again"))
+                .isInstanceOf(TaskQuestionChangedException.class);
+        awaitStatus(tasks, id, "DONE");
+        assertThat(service.waitingTasks()).noneMatch(w -> w.task().id().equals(id));
     }
 
     @Test
@@ -310,14 +520,61 @@ class TaskServiceTest {
     }
 
     @Test
-    void aWritingTasksGenreSurvivesTheLinkCheckOfItsMaterials() {
-        TaskService service = service(new FakeRunner(() -> "done."), new InMemoryTaskStore());
-        service.setHarnesses(List.of(new com.superagent.task.harness.article.ArticleHarness()));
-        service.useScheduler(() -> { });
-        service.useLinkReader((url, user) -> new com.superagent.core.link.LinkContent(url, "课程介绍", "正文", com.superagent.core.link.LinkContent.PUBLIC, true));
-        TaskDto t = service.create(new CreateTaskRequest("缓存方案", "读 https://x.feishu.cn/docx/public，写一份技术方案", null, null, null, null, null, null,
-                "article", null, null, null, null, "技术方案"), "alice");
-        assertThat(service.detail(t.id(), "alice").harness().article().genre()).isEqualTo("技术方案");
+    void tasksCanLinkToThePoolButCannotLinkAcrossProjects() {
+        TaskService service = service(new FakeRunner(() -> "done"), new InMemoryTaskStore());
+        var links = org.mockito.Mockito.mock(com.superagent.core.requirement.RequirementTaskLinks.class);
+        service.setRequirementLinks(links);
+        var projects = org.mockito.Mockito.mock(com.superagent.core.project.ProjectAccess.class);
+        org.mockito.Mockito.when(projects.projectOfAgent("a1")).thenReturn(Optional.of("p1"));
+        service.setProjects(projects);
+
+        var pool = new CreateTaskRequest("做需求", "完成需求", null, null, null, null, null, null,
+                "general", null, null, null, null, null, "#1", null, "pool");
+        var cross = new CreateTaskRequest("跨项目需求", "完成需求", null, null, null, null, null, null,
+                "general", null, null, null, null, null, "#1", null, "p2");
+
+        assertThatThrownBy(() -> service.create(cross, "tester", "a1", null, null))
+                .hasMessageContaining("同一项目");
+        String id = service.create(pool, "tester", "a1", null, null).id();
+        org.mockito.Mockito.verify(links).check("", "#1");
+        org.mockito.Mockito.verify(links).link(id, "", "#1", "agent:a1");
+    }
+
+    @Test
+    void aTaskCanLinkToSeveralRequirements() {
+        TaskService service = service(new FakeRunner(() -> "done"), new InMemoryTaskStore());
+        var links = org.mockito.Mockito.mock(com.superagent.core.requirement.RequirementTaskLinks.class);
+        org.mockito.Mockito.when(links.link(org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString())).thenReturn(List.of());
+        service.setRequirementLinks(links);
+
+        var request = new CreateTaskRequest("做需求", "完成需求", null, null, null, null, null, null,
+                "general", null, null, null, null, null, "#1, #2", null, "pool");
+        String id = service.create(request, "tester", "a1", null, null).id();
+
+        var inOrder = org.mockito.Mockito.inOrder(links);
+        inOrder.verify(links).check("", "#1");
+        inOrder.verify(links).check("", "#2");
+        inOrder.verify(links).link(id, "", "#1", "agent:a1");
+        inOrder.verify(links).link(id, "", "#2", "agent:a1");
+    }
+
+    @Test
+    void oneInvalidRequirementFailsTheWholeTaskAndLinksNone() {
+        InMemoryTaskStore tasks = new InMemoryTaskStore();
+        TaskService service = service(new FakeRunner(() -> "done"), tasks);
+        var links = org.mockito.Mockito.mock(com.superagent.core.requirement.RequirementTaskLinks.class);
+        org.mockito.Mockito.doThrow(new IllegalArgumentException("#2 还没被批准")).when(links).check("", "#2");
+        service.setRequirementLinks(links);
+
+        var request = new CreateTaskRequest("做需求", "完成需求", null, null, null, null, null, null,
+                "general", null, null, null, null, null, "#1,#2", null, "pool");
+        assertThatThrownBy(() -> service.create(request, "tester", "a1", null, null))
+                .hasMessageContaining("#2");
+        assertThat(tasks.listTasks()).isEmpty();
+        org.mockito.Mockito.verify(links, org.mockito.Mockito.never())
+                .link(org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString(),
+                        org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString());
     }
 
     @Test
@@ -391,6 +648,28 @@ class TaskServiceTest {
         service.recover(id); // the watchdog's action
         await().atMost(Duration.ofSeconds(5)).until(() ->
                 tasks.findTask(id).map(t -> t.status().name()).orElse("").equals("DONE"));
+    }
+
+    /** A task from before the Workers, its workspace on this server: it ends with why, and isn't retried. */
+    @Test
+    void aTaskWhoseWorkspaceWasLeftOnThisServerEndsAndIsNotRetried() {
+        InMemoryTaskStore tasks = new InMemoryTaskStore();
+        java.util.concurrent.atomic.AtomicInteger runs = new java.util.concurrent.atomic.AtomicInteger();
+        TaskService service = service(new FakeRunner(() -> {
+            runs.incrementAndGet();
+            return "交付完成。";
+        }), tasks);
+        String id = service.create(brief("from before")).id();
+        awaitStatus(tasks, id, "DONE");
+
+        // Now the Workers: its workspace (made here before) can't be used.
+        service.setPlacement(org.mockito.Mockito.mock(com.superagent.worker.hub.WorkspacePlacement.class));
+        tasks.save(tasks.findTask(id).orElseThrow().withStatus(com.superagent.core.task.TaskStatus.RUNNING));
+        service.recover(id);
+
+        awaitStatus(tasks, id, "ERROR");
+        assertThat(tasks.findTask(id).orElseThrow().error()).contains("执行环境已切到执行机器", "请重新发起");
+        assertThat(runs).as("nothing ran").hasValue(1);
     }
 
     /** Records each agent run's session wiring; blocks the run whose 1-based index is {@code blockAt} until released. */
@@ -616,33 +895,82 @@ class TaskServiceTest {
 
     @Test
     void aFailureTheWatchdogWillRetryIsNotNewsAndTheLastOneIsToldOnceWithModelAndRetries() {
-        InMemoryTaskStore tasks = new InMemoryTaskStore();
-        AgentRunner failing = new AgentRunner() {
+        List<String> causes = List.of("disk full", "network down", "quota hit", "cli crashed", "timeout");
+        java.util.concurrent.atomic.AtomicInteger run = new java.util.concurrent.atomic.AtomicInteger();
+        List<com.superagent.core.notice.NoticeEvents.TaskStatusChanged> errors = failingService(
+                () -> "boom: " + causes.get(Math.min(run.getAndIncrement(), causes.size() - 1)));
+        String id = failingTask;
+        for (int n = 1; n <= 5; n++) {
+            int expected = n;
+            await().atMost(Duration.ofSeconds(5)).until(() -> errors.size() == expected);
+            if (n < 5) {
+                failing.recover(id);
+            }
+        }
+        assertThat(errors.subList(0, 4)).allMatch(e -> e.retrying());
+        var last = errors.get(4);
+        assertThat(last.retrying()).isFalse();
+        assertThat(last.error()).contains("已重试 4 次", "boom: timeout", "模型");
+        failing.recover(id); // budget used up: nothing more is published
+        assertThat(errors).hasSize(5);
+    }
+
+    @Test
+    void aRetryGoesOnInTheTasksOwnConversationUnlessTheApiRejectsIt() {
+        List<String> causes = List.of("boom: cli crashed", "API Error: 400 invalid_request_error: thinking block", "boom: timeout");
+        java.util.concurrent.atomic.AtomicInteger run = new java.util.concurrent.atomic.AtomicInteger();
+        List<com.superagent.core.notice.NoticeEvents.TaskStatusChanged> errors = failingService(() -> causes.get(run.getAndIncrement()));
+        for (int n = 1; n <= 2; n++) {
+            int expected = n;
+            await().atMost(Duration.ofSeconds(5)).until(() -> errors.size() == expected);
+            failing.recover(failingTask);
+        }
+        await().atMost(Duration.ofSeconds(5)).until(() -> failingRuns.size() == 3);
+        assertThat(failingRuns.get(1)).startsWith("resume "); // a crash: same conversation, context kept
+        assertThat(failingRuns.get(2)).isEqualTo("new");     // a conversation the API rejects is left for a new one
+    }
+
+    @Test
+    void theSameFailureTwiceInARowIsNotRetriedAgain() {
+        // e.g. a git command the repository's setup always rejects: a fresh session can't change that
+        List<com.superagent.core.notice.NoticeEvents.TaskStatusChanged> errors = failingService(
+                () -> "boom: git add failed at 10:48:" + System.nanoTime() % 60);
+        await().atMost(Duration.ofSeconds(5)).until(() -> errors.size() == 1);
+        assertThat(errors.get(0).retrying()).isTrue();
+        failing.recover(failingTask);
+        await().atMost(Duration.ofSeconds(5)).until(() -> errors.size() == 2);
+        assertThat(errors.get(1).retrying()).isFalse();
+        assertThat(errors.get(1).error()).contains("已重试 1 次", "连续两次同样的错误");
+        failing.recover(failingTask);
+        assertThat(errors).hasSize(2);
+
+        // The owner's "continue" (say, once the cause is fixed) runs the same task again, on the spot.
+        assertThat(failing.resume(failingTask, "tester").id()).isEqualTo(failingTask);
+        await().atMost(Duration.ofSeconds(5)).until(() -> errors.size() == 3);
+    }
+
+    private TaskService failing;
+    private String failingTask;
+    /** Per run of {@link #failingService}: "new" for a fresh conversation, else "resume <id>". */
+    private final List<String> failingRuns = Collections.synchronizedList(new ArrayList<>());
+
+    /** A service whose every run fails with the next of {@code cause}; its task is started right away. */
+    private List<com.superagent.core.notice.NoticeEvents.TaskStatusChanged> failingService(java.util.function.Supplier<String> cause) {
+        AgentRunner runner = new AgentRunner() {
             @Override public AgentType type() { return AgentType.CLAUDE; }
             @Override public void run(AgentRunRequest req, AgentEventSink sink, Cancellation c) {
-                sink.emit(new AgentEvent(req.sessionId(), null, 0, AgentEventType.ERROR, "boom: cli crashed", Instant.now()));
+                failingRuns.add(req.agentSessionId() == null ? "new" : "resume " + req.agentSessionId());
+                sink.emit(new AgentEvent(req.sessionId(), null, 0, AgentEventType.ERROR, cause.get(), Instant.now()));
             }
         };
         List<com.superagent.core.notice.NoticeEvents.TaskStatusChanged> errors = Collections.synchronizedList(new ArrayList<>());
-        TaskService service = new TaskService(tasks, new InMemoryTaskPhaseStore(), new InMemoryTaskRunStateStore(),
-                new InMemoryRunStore(), List.of(failing), IMAGES, System.getProperty("java.io.tmpdir") + "/sa-test-" + UUID.randomUUID(),
+        failing = new TaskService(new InMemoryTaskStore(), new InMemoryTaskPhaseStore(), new InMemoryTaskRunStateStore(),
+                new InMemoryRunStore(), List.of(runner), IMAGES, System.getProperty("java.io.tmpdir") + "/sa-test-" + UUID.randomUUID(),
                 "", "", false, 50, "tester", null, null, null,
                 e -> { if (e instanceof com.superagent.core.notice.NoticeEvents.TaskStatusChanged t && t.status().equals("error")) errors.add(t); },
                 null);
-        String id = service.create(coding("写点代码")).id();
-        for (int n = 1; n <= 10; n++) {
-            int expected = n;
-            await().atMost(Duration.ofSeconds(5)).until(() -> errors.size() == expected);
-            if (n < 10) {
-                service.recover(id);
-            }
-        }
-        assertThat(errors.subList(0, 9)).allMatch(e -> e.retrying());
-        var last = errors.get(9);
-        assertThat(last.retrying()).isFalse();
-        assertThat(last.error()).contains("已重试 9 次", "boom: cli crashed", "模型");
-        service.recover(id); // budget used up: nothing more is published
-        assertThat(errors).hasSize(10);
+        failingTask = failing.create(coding("写点代码")).id();
+        return errors;
     }
 
     /** The user's case: A's session was later taken by B, which now waits for a confirmation. */
@@ -785,6 +1113,224 @@ class TaskServiceTest {
     }
 
     /**
+     * On an employee's own computer the run is on their own sign-in: the CLI they named runs as they named it, the
+     * company's tiers neither pick another nor move it to a dearer company model, and the company needs no Key for it.
+     */
+    @Test
+    void onTheirOwnComputerTheCliTheyNamedIsNotRepickedByTheCompanysTiers() {
+        InMemoryTaskStore tasks = new InMemoryTaskStore();
+        List<String> models = Collections.synchronizedList(new ArrayList<>());
+        AgentRunner runner = new AgentRunner() {
+            @Override public AgentType type() { return AgentType.CLAUDE; }
+            @Override public boolean runsOnOwnSignIn() { return true; }
+            @Override public void run(AgentRunRequest req, AgentEventSink sink, Cancellation c) {
+                models.add(String.valueOf(req.model()));
+                // What the CLI says its own sign-in spent: not the company's money.
+                sink.emit(new AgentEvent(req.sessionId(), null, 0, AgentEventType.USAGE, "1.25", Instant.now()));
+                sink.emit(new AgentEvent(req.sessionId(), null, 0, AgentEventType.RESULT, "done", Instant.now()));
+            }
+        };
+        List<com.superagent.core.task.TaskModelChoice> kept = Collections.synchronizedList(new ArrayList<>());
+        com.superagent.core.task.TaskModelChoiceStore store = new com.superagent.core.task.TaskModelChoiceStore() {
+            @Override public void save(com.superagent.core.task.TaskModelChoice c) { kept.add(c); }
+            @Override public List<com.superagent.core.task.TaskModelChoice> list(String id) {
+                return kept.stream().filter(c -> c.taskId().equals(id)).toList();
+            }
+        };
+        AtomicInteger judged = new AtomicInteger();
+        TaskService service = service(runner, tasks);
+        service.setModelSelection(new com.superagent.core.task.TaskModelSelector() {
+            @Override public boolean enabled() { return true; }
+            @Override public Optional<com.superagent.core.task.TaskModelChoice> choose(Task t) {
+                judged.incrementAndGet();
+                return Optional.of(new com.superagent.core.task.TaskModelChoice(t.id(), 0, "judge", "easy", "fast", "cheap",
+                        "claude", "judge-model", "- cheap", "easy one", Instant.now()));
+            }
+            @Override public Optional<com.superagent.core.task.TaskModelChoice> escalate(Task t, String failure) {
+                return Optional.empty();
+            }
+        }, store);
+        com.superagent.worker.hub.RunLocations places = org.mockito.Mockito.mock(com.superagent.worker.hub.RunLocations.class);
+        org.mockito.Mockito.when(places.decideForTask(org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any()))
+                .thenReturn(com.superagent.worker.hub.RunLocations.MY_COMPUTER);
+        service.setRunLocations(places);
+        // The company has no Key for it: its own sign-in on that computer is what runs, so none is looked for.
+        CredentialService noKeys = org.mockito.Mockito.mock(CredentialService.class);
+        org.mockito.Mockito.when(noKeys.current(org.mockito.ArgumentMatchers.anyString()))
+                .thenThrow(new IllegalStateException("本公司还没有配置 claude 的 API Key"));
+        service.setCredentials(noKeys);
+        com.superagent.worker.hub.PersonalRuns own = org.mockito.Mockito.mock(com.superagent.worker.hub.PersonalRuns.class);
+        org.mockito.Mockito.when(own.ownerOf(org.mockito.ArgumentMatchers.any())).thenReturn(Optional.of("tester"));
+        org.mockito.Mockito.when(own.onTheirAccount(org.mockito.ArgumentMatchers.any()))
+                .thenAnswer(i -> i.getArgument(0));
+        org.mockito.Mockito.when(own.note(org.mockito.ArgumentMatchers.any())).thenReturn("在 tester 的电脑上执行");
+        service.setPersonalRuns(own);
+        service.useScheduler(() -> { });
+
+        String id = service.create(briefFor("整理会议纪要", "claude", null)).id();
+        service.awaitingAdmission().forEach(service::admit);
+        awaitStatus(tasks, id, "DONE");
+
+        assertThat(judged).hasValue(0);
+        assertThat(models).containsExactly("null"); // the CLI's own default, not the tier's "cheap"
+        assertThat(service.modelChoices(id, "tester")).extracting(c -> c.by() + ":" + c.model())
+                .containsExactly("user:claude 自己的默认模型");
+        assertThat(java.util.Objects.requireNonNullElse(tasks.findTask(id).orElseThrow().spend(), BigDecimal.ZERO)).as("not the company's spend").isZero();
+
+        // Set off with a company model and no CLI named (SuperAgent's stand-in): that model isn't what runs there.
+        String other = service.create(briefFor("写周报", null, "strong")).id();
+        assertThat(tasks.findTask(other).orElseThrow().model()).isNull();
+        service.awaitingAdmission().forEach(service::admit);
+        awaitStatus(tasks, other, "DONE");
+        assertThat(judged).hasValue(0);
+        assertThat(models).containsExactly("null", "null");
+        assertThat(service.modelChoices(other, "tester").get(0).reasoning()).contains("默认的 claude");
+    }
+
+    /** A review on an employee's own computer runs there on a CLI's own sign-in: one that can, and that is there. */
+    @Test
+    void aReviewOnTheirOwnComputerIsOnACliThereOnItsOwnSignIn() {
+        AgentRunner claude = new AgentRunner() {
+            @Override public AgentType type() { return AgentType.CLAUDE; }
+            @Override public boolean runsOnOwnSignIn() { return true; }
+            @Override public void run(AgentRunRequest req, AgentEventSink sink, Cancellation c) { }
+        };
+        AgentRunner codex = new AgentRunner() {
+            @Override public AgentType type() { return AgentType.CODEX; }
+            @Override public boolean runsOnOwnSignIn() { return true; }
+            @Override public void run(AgentRunRequest req, AgentEventSink sink, Cancellation c) { }
+        };
+        AgentRunner kimi = new AgentRunner() {
+            @Override public AgentType type() { return AgentType.KIMI; }
+            @Override public void run(AgentRunRequest req, AgentEventSink sink, Cancellation c) { }
+        };
+        InMemoryTaskStore tasks = new InMemoryTaskStore();
+        TaskService service = new TaskService(tasks, new InMemoryTaskPhaseStore(), new InMemoryTaskRunStateStore(),
+                new InMemoryRunStore(), List.of(claude, codex, kimi), IMAGES,
+                System.getProperty("java.io.tmpdir") + "/sa-test-" + UUID.randomUUID(), "", "", false, 50, "tester",
+                null, null, null, null, null);
+        List<Set<String>> offered = Collections.synchronizedList(new ArrayList<>());
+        service.setModelSelection(new com.superagent.core.task.TaskModelSelector() {
+            @Override public boolean enabled() { return true; }
+            @Override public Optional<com.superagent.core.task.TaskModelChoice> choose(Task t) { return Optional.empty(); }
+            @Override public Optional<com.superagent.core.task.TaskModelChoice> escalate(Task t, String f) { return Optional.empty(); }
+            @Override public Optional<com.superagent.core.task.TaskModelChoice> reviewer(Task t, ReviewPurpose p, Set<String> clis) {
+                offered.add(clis);
+                return Optional.of(new com.superagent.core.task.TaskModelChoice(t.id(), 0, "reviewer", null, null,
+                        "gpt-6-luna", "codex", null, null, "another model than the doer's", Instant.now()));
+            }
+        }, null);
+        com.superagent.worker.hub.PersonalRuns own = org.mockito.Mockito.mock(com.superagent.worker.hub.PersonalRuns.class);
+        org.mockito.Mockito.when(own.ownerOf(org.mockito.ArgumentMatchers.any())).thenReturn(Optional.of("tester"));
+        service.setPersonalRuns(own);
+        com.superagent.worker.hub.WorkspacePlacement placement = org.mockito.Mockito.mock(com.superagent.worker.hub.WorkspacePlacement.class);
+        org.mockito.Mockito.when(placement.runnersOnTheirComputer("tester")).thenReturn(List.of("codex", "kimi"));
+        service.setPlacement(placement);
+        Task task = new Task("t-review", "整理", "做", com.superagent.core.task.TaskSource.WEB_CHAT, null, null, null,
+                com.superagent.core.task.TaskStatus.RUNNING, 0, BigDecimal.ZERO, null, AgentType.CLAUDE,
+                "worker:pc:/home/tester/ws", "tester", null, Instant.now(), null, null, Instant.now(), null);
+
+        com.superagent.core.task.TaskModelChoice review = service.harnessHost.reviewer(task).orElseThrow();
+
+        assertThat(offered).singleElement().isEqualTo(Set.of("codex")); // claude isn't there, kimi can't on its own sign-in
+        assertThat(review.cli()).isEqualTo("codex");
+        assertThat(review.model()).isEqualTo("codex 自己的默认模型");
+    }
+
+    /**
+     * Only Qoder on their computer, the work done on it: the review switches to another model their account lists
+     * (the one they set for reviews, else the first that isn't the default), never the doer's default again.
+     */
+    @Test
+    void aReviewOnTheSameCliOnTheirComputerSwitchesToAnotherModelTheirAccountHas() {
+        AgentRunner qoder = new AgentRunner() {
+            @Override public AgentType type() { return AgentType.QODER; }
+            @Override public boolean runsOnOwnSignIn() { return true; }
+            @Override public void run(AgentRunRequest req, AgentEventSink sink, Cancellation c) { }
+        };
+        TaskService service = new TaskService(new InMemoryTaskStore(), new InMemoryTaskPhaseStore(), new InMemoryTaskRunStateStore(),
+                new InMemoryRunStore(), List.of(qoder), IMAGES,
+                System.getProperty("java.io.tmpdir") + "/sa-test-" + UUID.randomUUID(), "", "", false, 50, "tester",
+                null, null, null, null, null);
+        service.setModelSelection(new com.superagent.core.task.TaskModelSelector() {
+            @Override public boolean enabled() { return true; }
+            @Override public Optional<com.superagent.core.task.TaskModelChoice> choose(Task t) { return Optional.empty(); }
+            @Override public Optional<com.superagent.core.task.TaskModelChoice> escalate(Task t, String f) { return Optional.empty(); }
+            @Override public Optional<com.superagent.core.task.TaskModelChoice> reviewer(Task t, ReviewPurpose p, Set<String> clis) {
+                return Optional.of(new com.superagent.core.task.TaskModelChoice(t.id(), 0, "reviewer", null, null,
+                        "qwen-company", "qoder", null, null, "the company's pick", Instant.now()));
+            }
+        }, null);
+        com.superagent.worker.hub.PersonalRuns own = org.mockito.Mockito.mock(com.superagent.worker.hub.PersonalRuns.class);
+        org.mockito.Mockito.when(own.ownerOf(org.mockito.ArgumentMatchers.any())).thenReturn(Optional.of("tester"));
+        service.setPersonalRuns(own);
+        com.superagent.worker.hub.WorkspacePlacement placement = org.mockito.Mockito.mock(com.superagent.worker.hub.WorkspacePlacement.class);
+        org.mockito.Mockito.when(placement.runnersOnTheirComputer("tester")).thenReturn(List.of("qoder"));
+        org.mockito.Mockito.when(placement.modelsOnTheirComputer("tester", "qoder"))
+                .thenReturn(List.of("Auto", "Fast", "Qwen4-Max", "DeepSeek-V4-Pro"));
+        service.setPlacement(placement);
+        Task task = new Task("t-review-q", "整理", "做", com.superagent.core.task.TaskSource.WEB_CHAT, null, null, null,
+                com.superagent.core.task.TaskStatus.RUNNING, 0, BigDecimal.ZERO, null, AgentType.QODER,
+                "worker:pc:/home/tester/ws", "tester", null, Instant.now(), null, null, Instant.now(), null);
+
+        com.superagent.core.task.TaskModelChoice review = service.harnessHost.reviewer(task).orElseThrow();
+        assertThat(review.cli()).isEqualTo("qoder");
+        assertThat(review.model()).as("not Auto or Fast: the doer's default").isEqualTo("Qwen4-Max");
+
+        org.mockito.Mockito.when(placement.reviewModelOnTheirComputer("tester")).thenReturn(Optional.of("DeepSeek-V4-Pro"));
+        assertThat(service.harnessHost.reviewer(task).orElseThrow().model()).as("their own pick").isEqualTo("DeepSeek-V4-Pro");
+
+        org.mockito.Mockito.when(placement.modelsOnTheirComputer("tester", "qoder")).thenReturn(List.of());
+        com.superagent.core.task.TaskModelChoice same = service.harnessHost.reviewer(task).orElseThrow();
+        assertThat(same.model()).as("nothing listed: its default").isEqualTo("qoder 自己的默认模型");
+        assertThat(same.reasoning()).as("said plainly").contains("评审和开发是同一个模型");
+    }
+
+    /** The company's pick is the doer's own CLI, another is on their computer: the review goes to that one. */
+    @Test
+    void aReviewOnTheirComputerGoesToAnotherCliThanTheDoersWhenOneIsThere() {
+        AgentRunner claude = new AgentRunner() {
+            @Override public AgentType type() { return AgentType.CLAUDE; }
+            @Override public boolean runsOnOwnSignIn() { return true; }
+            @Override public void run(AgentRunRequest req, AgentEventSink sink, Cancellation c) { }
+        };
+        AgentRunner codex = new AgentRunner() {
+            @Override public AgentType type() { return AgentType.CODEX; }
+            @Override public boolean runsOnOwnSignIn() { return true; }
+            @Override public void run(AgentRunRequest req, AgentEventSink sink, Cancellation c) { }
+        };
+        TaskService service = new TaskService(new InMemoryTaskStore(), new InMemoryTaskPhaseStore(), new InMemoryTaskRunStateStore(),
+                new InMemoryRunStore(), List.of(claude, codex), IMAGES,
+                System.getProperty("java.io.tmpdir") + "/sa-test-" + UUID.randomUUID(), "", "", false, 50, "tester",
+                null, null, null, null, null);
+        service.setModelSelection(new com.superagent.core.task.TaskModelSelector() {
+            @Override public boolean enabled() { return true; }
+            @Override public Optional<com.superagent.core.task.TaskModelChoice> choose(Task t) { return Optional.empty(); }
+            @Override public Optional<com.superagent.core.task.TaskModelChoice> escalate(Task t, String f) { return Optional.empty(); }
+            @Override public Optional<com.superagent.core.task.TaskModelChoice> reviewer(Task t, ReviewPurpose p, Set<String> clis) {
+                return Optional.of(new com.superagent.core.task.TaskModelChoice(t.id(), 0, "reviewer", null, null,
+                        "sonnet", "claude", null, null, "the company's cheaper Claude", Instant.now()));
+            }
+        }, null);
+        com.superagent.worker.hub.PersonalRuns own = org.mockito.Mockito.mock(com.superagent.worker.hub.PersonalRuns.class);
+        org.mockito.Mockito.when(own.ownerOf(org.mockito.ArgumentMatchers.any())).thenReturn(Optional.of("tester"));
+        service.setPersonalRuns(own);
+        com.superagent.worker.hub.WorkspacePlacement placement = org.mockito.Mockito.mock(com.superagent.worker.hub.WorkspacePlacement.class);
+        org.mockito.Mockito.when(placement.runnersOnTheirComputer("tester")).thenReturn(List.of("claude", "codex"));
+        service.setPlacement(placement);
+        Task task = new Task("t-review-c", "整理", "做", com.superagent.core.task.TaskSource.WEB_CHAT, null, null, null,
+                com.superagent.core.task.TaskStatus.RUNNING, 0, BigDecimal.ZERO, null, AgentType.CLAUDE,
+                "worker:pc:/home/tester/ws", "tester", null, Instant.now(), null, null, Instant.now(), null);
+
+        com.superagent.core.task.TaskModelChoice review = service.harnessHost.reviewer(task).orElseThrow();
+
+        assertThat(review.cli()).isEqualTo("codex");
+        assertThat(review.model()).isEqualTo("codex 自己的默认模型");
+        assertThat(review.reasoning()).contains("开发用的是 claude");
+    }
+
+    /**
      * A harness that stops on something only the user can fix waits on them: no stronger model, no watchdog retry, and
      * saying "continue" with nothing changed neither logs nor notifies again. A failure that isn't the model's doesn't
      * move it up either.
@@ -825,15 +1371,15 @@ class TaskServiceTest {
                 return kept.stream().filter(c -> c.taskId().equals(id)).toList();
             }
         });
-        service.setHarnesses(List.of(new com.superagent.task.harness.TaskHarness() {
+        service.setHarnesses(List.of(new com.superagent.plugin.api.TaskHarness() {
             @Override public String kind() { return "general"; }
-            @Override public com.superagent.task.harness.HarnessState start(Task task, String delivery) {
-                var s = new com.superagent.task.harness.HarnessState();
+            @Override public com.superagent.plugin.api.HarnessState start(Task task, String delivery) {
+                var s = new com.superagent.plugin.api.HarnessState();
                 s.harness = "general";
-                s.steps = new ArrayList<>(List.of(new com.superagent.task.harness.HarnessState.Step("listen", "听写")));
+                s.steps = new ArrayList<>(List.of(new com.superagent.plugin.api.HarnessState.Step("listen", "听写")));
                 return s;
             }
-            @Override public void drive(com.superagent.task.harness.HarnessRun run) {
+            @Override public void drive(com.superagent.plugin.api.HarnessRun run) {
                 var step = run.state().current();
                 if ("坏了".equals(run.reply())) {
                     run.fail(step, "听写服务出错", false);
@@ -858,7 +1404,8 @@ class TaskServiceTest {
         assertThat(notices).filteredOn(n -> n.status().equals("needs_confirmation"))
                 .extracting(com.superagent.core.notice.NoticeEvents.TaskStatusChanged::repeated).containsExactly(false, true);
         List<String> log = runStore.listEvents(id).stream().map(AgentEvent::payload).toList();
-        assertThat(log).filteredOn(l -> l.contains("ffmpeg")).hasSize(1); // asked once
+        assertThat(log).filteredOn(l -> l.contains("ffmpeg")).hasSize(2); // asked, then answered to the reply
+        assertThat(log).filteredOn(l -> l.contains("还是没成功")).hasSize(1);
         assertThat(log).filteredOn(l -> l.contains("同时听写")).hasSize(1);
         assertThat(log).filteredOn(l -> l.contains("── 听写")).hasSize(1);
 
@@ -979,10 +1526,17 @@ class TaskServiceTest {
                 String p = req.prompt();
                 if (p.contains("## 这一轮：拆分")) {
                     for (int i = 1; i <= 7; i++) {
-                        svc.get().createSubtask(parentId.get(), "tester", "第 " + i + " 块", "调研第 " + i + " 块");
+                        String kid = svc.get().createSubtask(parentId.get(), "tester", "第 " + i + " 块", "调研第 " + i + " 块").id();
+                        // The clock is set back after this (NTP, a VM resuming): the subtasks look newer than the
+                        // summary that follows them, which must still run once, not again and again.
+                        Task k = tasks.findTask(kid).orElseThrow();
+                        tasks.save(new Task(k.id(), k.title(), k.brief(), k.source(), k.repo(), k.branch(), k.flow(),
+                                k.status(), k.progress(), k.spend(), k.model(), k.agentType(), k.workspaceDir(), k.createdBy(),
+                                k.error(), k.createdAt().plus(Duration.ofHours(1)), k.startedAt(), k.finishedAt(),
+                                k.updatedAt(), k.tier()));
                     }
                     reply(req, sink, "计划：分 7 块同时调研");
-                } else if (p.startsWith(ComplexTaskPrompts.SUMMARY_MARK)) {
+                } else if (p.startsWith(com.superagent.task.plugin.DemoSplit.MARK)) {
                     summaries.add(p);
                     reply(req, sink, "最终结论：7 块都齐了");
                 } else {
@@ -1007,7 +1561,7 @@ class TaskServiceTest {
 
             assertThat(most.get()).isBetween(2, 5); // side by side, never more than the default limit of 5
             assertThat(summaries).singleElement().satisfies(sum -> {
-                assertThat(sum).contains("7 个子任务都结束了（完成 7 个）");
+                assertThat(sum).contains("7 个子任务");
                 for (int i = 1; i <= 7; i++) {
                     assertThat(sum).contains("结果：调研第 " + i + " 块 查到了");
                 }
@@ -1023,7 +1577,7 @@ class TaskServiceTest {
             assertThat(rel.subtasks()).hasSize(7).allSatisfy(k -> assertThat(k.parentId()).isEqualTo(id));
             assertThat(service.subtaskRoom(id)).isEqualTo(3); // 10 by default, 7 used
             assertThatThrownBy(() -> service.createSubtask(rel.subtasks().get(0).id(), "tester", "x", "y"))
-                    .hasMessageContaining("只有复杂任务"); // one level only
+                    .hasMessageContaining("不能拆子任务"); // one level only
         } finally {
             loop.interrupt();
         }
@@ -1047,6 +1601,13 @@ class TaskServiceTest {
             return false;
         }
         return true;
+    }
+
+    @Test
+    void aBriefsMaterialsAreTheFilesItNames() {
+        String a = "11111111-1111-1111-1111-111111111111", b = "22222222-2222-2222-2222-222222222222";
+        assertThat(TaskService.materials("资料：\n→ 文件 " + a + "（文档 A.md）\n→ 文件 " + b + "（文档 B.md）"))
+                .containsExactly(Map.entry(a, "文档 A.md"), Map.entry(b, "文档 B.md"));
     }
 
     @Test
@@ -1114,32 +1675,70 @@ class TaskServiceTest {
     }
 
     @Test
-    void anArticleTaskIsCreatedWithTheEightWritingSteps() {
+    void aWorkTypeTaskRunsItsStepsWaitsForTheConfirmationAndIsReviewedBeforeItIsDelivered() {
+        String text = """
+                ---
+                worktype: demo
+                acceptance:
+                  - 给出了三个方案
+                steps:
+                  - key: goal
+                    name: 确定目标
+                    do: confirm
+                  - key: survey
+                    name: 业界调研
+                    do: work
+                  - key: review
+                    name: Review
+                    do: review
+                ---
+                ## 确定目标
+                问清楚目标。
+                ## 业界调研
+                找三个方案。
+                """;
+        // The work type comes from its text here (in the app, from the skills the creator can see).
+        com.superagent.task.harness.worktype.WorkTypeHarness harness = new com.superagent.task.harness.worktype.WorkTypeHarness() {
+            @Override
+            public com.superagent.plugin.api.HarnessState start(com.superagent.core.task.Task task, String delivery, String genre) {
+                assertThat(genre).isEqualTo("演示");
+                return com.superagent.task.harness.worktype.WorkTypeTestStates.of(text, genre);
+            }
+        };
         InMemoryTaskStore tasks = new InMemoryTaskStore();
+        List<String> prompts = Collections.synchronizedList(new ArrayList<>());
         AgentRunner runner = new AgentRunner() {
             @Override public AgentType type() { return AgentType.CLAUDE; }
             @Override public void run(AgentRunRequest req, AgentEventSink sink, Cancellation c) {
-                reply(req, sink, "不会跑到这里");
+                prompts.add(req.prompt());
+                String p = req.prompt();
+                reply(req, sink, p.startsWith("你是独立检查员") ? "1. ✅ 甲、乙、丙三个方案都在\nVERDICT: PASS"
+                        : p.contains("第 1 步：确定目标") ? "目标：选一个缓存方案。" : "调研好了：甲、乙、丙。");
             }
         };
-        TaskService service = service(runner, tasks);
-        service.setHarnesses(List.of(new com.superagent.task.harness.article.ArticleHarness()));
-        service.useScheduler(() -> { }); // recorded, not run
-        String id = service.create(new CreateTaskRequest("写提纲的方法", "写一篇公众号文章，读者是产品经理，1500 字", null, null, null,
-                null, null, null, "article")).id();
+        TaskService service = service(runner, tasks, new InMemoryTaskPhaseStore(), 50);
+        service.setHarnesses(List.of(harness));
+        Thread loop = schedulerLoop(service);
+        try {
+            String id = service.create(new CreateTaskRequest("选缓存方案", "比较几种缓存方案", null, null, null, null, null, null,
+                    "worktype", null, null, null, List.of(), "演示")).id();
+            await().atMost(Duration.ofSeconds(15)).until(() -> tasks.findTask(id).orElseThrow().status().name().equals("NEEDS_CONFIRMATION"));
+            assertThat(tasks.findTask(id).orElseThrow().flow()).isEqualTo("worktype");
+            var waiting = service.detail(id, "tester").harness();
+            assertThat(waiting.steps()).extracting(com.superagent.api.task.HarnessDto.Step::name)
+                    .containsExactly("确定目标", "业界调研", "Review", "交付");
+            assertThat(waiting.steps().get(0).status()).isEqualTo("waiting");
 
-        assertThat(tasks.findTask(id).orElseThrow().flow()).isEqualTo("article");
-        var h = service.detail(id, "tester").harness();
-        assertThat(h.harness()).isEqualTo("article");
-        assertThat(h.steps()).extracting(com.superagent.api.task.HarnessDto.Step::key)
-                .containsExactly("brief", "research", "outline", "draft", "check", "review", "revise", "deliver");
-        assertThat(h.article()).isNotNull();
-        assertThat(h.general()).isNull();
-        assertThat(h.article().genre()).isNull();
-
-        String withGenre = service.create(new CreateTaskRequest("缓存方案", "写一份技术方案", null, null, null, null, null, null, "article",
-                null, null, null, null, "技术方案")).id();
-        assertThat(service.detail(withGenre, "tester").harness().article().genre()).isEqualTo("技术方案");
+            service.sendMessage(id, "tester", "确认");
+            await().atMost(Duration.ofSeconds(15)).until(() -> tasks.findTask(id).orElseThrow().status().name().equals("DONE"));
+            var done = service.detail(id, "tester").harness();
+            assertThat(done.general().checks()).singleElement().satisfies(c -> assertThat(c.verdict()).isEqualTo("PASS"));
+            assertThat(done.criteria()).allSatisfy(c -> assertThat(c.met()).isTrue());
+            assertThat(prompts).anyMatch(p -> p.contains("工作类型「演示」") && p.contains("问清楚目标"))
+                    .anyMatch(p -> p.contains("第 2 步：业界调研") && p.contains("找三个方案"));
+        } finally {
+            loop.interrupt();
+        }
     }
 
     @Test
@@ -1228,7 +1827,7 @@ class TaskServiceTest {
                     svc.get().createSubtask(parentId.get(), "tester", "好的一块", "调研能查到的");
                     svc.get().createSubtask(parentId.get(), "tester", "坏的一块", "调研查不到的");
                     reply(req, sink, "计划：两块");
-                } else if (p.startsWith(ComplexTaskPrompts.SUMMARY_MARK)) {
+                } else if (p.startsWith(com.superagent.task.plugin.DemoSplit.MARK)) {
                     summaries.add(p);
                     if (summaries.size() == 1) {
                         svc.get().createSubtask(parentId.get(), "tester", "补派", "换个办法调研");
@@ -1268,8 +1867,8 @@ class TaskServiceTest {
             await().atMost(Duration.ofSeconds(15)).until(() -> tasks.findTask(id).orElseThrow().status().name().equals("DONE"));
 
             assertThat(summaries).hasSize(2);
-            assertThat(summaries.get(0)).contains("完成 1 个，失败 1 个", "失败原因", "可以用 mcp__superagent__create_subtask 补派");
-            assertThat(summaries.get(1)).contains("第 2 轮", "3 个子任务都结束了");
+            assertThat(summaries.get(0)).contains("DONE", "ERROR", "失败原因", "还能补派");
+            assertThat(summaries.get(1)).contains("第 2 轮", "3 个子任务");
             assertThat(service.lastAnswer(id)).contains("补派补上");
             assertThat(service.subtaskRoom(id)).isEqualTo(8); // the replacement didn't use up the limit
         } finally {
@@ -1338,21 +1937,76 @@ class TaskServiceTest {
 
         assertThat(prompts.stream().filter(p -> p.contains("项目里的活"))).isNotEmpty().allMatch(p -> p.contains("金额两位小数"));
         assertThat(prompts.stream().filter(p -> p.contains("项目外的活"))).isNotEmpty().noneMatch(p -> p.contains("项目共同上下文"));
-        assertThat(TaskService.withToolRules("做事", true)).contains("【交付规则】", "【沉淀规则】", "agent_memory_write");
+        assertThat(TaskService.withToolRules("做事", true)).contains("【交付规则】", "【沉淀规则】", "【省调用规则】", "agent_memory_write");
         assertThat(TaskService.withToolRules("做事", false)).isEqualTo("做事");
 
-        String targets = service.codingTargets("tester", "a1");
-        assertThat(targets).startsWith("本项目的仓库").contains("api：/code/api", "交付方式 pr", "后端服务", "每个仓库建一个子任务");
-        assertThat(service.codingTargets("tester", "a2")).doesNotContain("本项目的仓库").contains("最近用过的代码位置");
+    }
+
+    @Test
+    void projectColleaguesCarryATaskOnButOnlyItsCreatorOrTheProjectOwnerStopsIt() {
+        InMemoryTaskStore tasks = new InMemoryTaskStore();
+        TaskService service = service(new FakeRunner(() -> "done."), tasks);
+        var projects = org.mockito.Mockito.mock(com.superagent.core.project.ProjectAccess.class);
+        org.mockito.Mockito.when(projects.projectOfTask(org.mockito.ArgumentMatchers.anyString())).thenReturn(Optional.of("p1"));
+        org.mockito.Mockito.when(projects.member("p1", "bob")).thenReturn(true);
+        org.mockito.Mockito.when(projects.member("p1", "carol")).thenReturn(true);
+        org.mockito.Mockito.when(projects.owns("p1", "carol")).thenReturn(true);
+        // Stubbed once: re-stubbing while a resumed task's thread calls the mock isn't safe.
+        var archived = new java.util.concurrent.atomic.AtomicBoolean();
+        org.mockito.Mockito.when(projects.projectArchived("p1")).thenAnswer(i -> archived.get());
+        for (String member : List.of("bob", "carol")) {
+            org.mockito.Mockito.when(projects.visibleThroughProject(org.mockito.ArgumentMatchers.any(),
+                    org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.eq(member))).thenReturn(true);
+        }
+        service.setProjects(projects);
+        Instant now = Instant.now();
+        java.util.function.BiConsumer<String, com.superagent.core.task.TaskStatus> save = (id, status) -> tasks.save(new Task(id,
+                "alice's", "brief", com.superagent.core.task.TaskSource.TASK_FORM, null, null, null, status, 50,
+                BigDecimal.ZERO, "m", AgentType.CLAUDE, null, "alice", null, now, now, now, null));
+        save.accept("t-asks", com.superagent.core.task.TaskStatus.NEEDS_CONFIRMATION);
+        save.accept("t-stopped", com.superagent.core.task.TaskStatus.STOPPED);
+
+        assertThatThrownBy(() -> service.stop("t-asks", "bob")).isInstanceOf(TaskForbiddenException.class);
+        assertThatThrownBy(() -> service.delete("t-asks", "bob")).isInstanceOf(TaskForbiddenException.class);
+        assertThatThrownBy(() -> service.resume("t-stopped", "dave")).isInstanceOf(TaskNotFoundException.class);
+        service.resume("t-stopped", "bob"); // a member carries it on, as alice's task
+        assertThat(tasks.findTask("t-stopped").orElseThrow().createdBy()).isEqualTo("alice");
+        service.stop("t-asks", "carol");
+        assertThat(tasks.findTask("t-asks").orElseThrow().status()).isEqualTo(com.superagent.core.task.TaskStatus.STOPPED);
+
+        archived.set(true);
+        save.accept("t-old", com.superagent.core.task.TaskStatus.STOPPED);
+        assertThatThrownBy(() -> service.resume("t-old", "bob")).isInstanceOf(TaskForbiddenException.class);
+    }
+
+    @Test
+    void workListLeavesOutAutomationTasks() {
+        InMemoryTaskStore tasks = new InMemoryTaskStore();
+        TaskService service = service(new FakeRunner(() -> "done."), tasks);
+        Instant now = Instant.now();
+        tasks.save(new Task("t-mine", "mine", "brief", com.superagent.core.task.TaskSource.TASK_FORM,
+                null, null, null, com.superagent.core.task.TaskStatus.DONE, 100, BigDecimal.ZERO,
+                "m", AgentType.CLAUDE, "/ws", "alice", null, now, now, now, now));
+        tasks.save(new Task("t-auto", "nightly", "brief", com.superagent.core.task.TaskSource.AUTOMATION,
+                null, null, null, com.superagent.core.task.TaskStatus.DONE, 100, BigDecimal.ZERO,
+                "m", AgentType.CLAUDE, "/ws", "alice", null, now, now, now, now));
+
+        assertThat(service.page("alice", null, null, null, TaskService.NOT_AUTOMATION, 1, 20).items())
+                .extracting(TaskDto::id).containsExactly("t-mine");
+        assertThat(service.page("alice", null, null, null, "automation", 1, 20).items())
+                .extracting(TaskDto::id).containsExactly("t-auto");
+        assertThat(service.facets("alice").sources()).extracting(f -> f.key() + "×" + f.count()).containsExactly("task_form×1");
     }
 
     @Test
     void independentCheckTurnsLeaveOutTheDoerButKeepTheProject() {
         List<String> systemPrompts = Collections.synchronizedList(new ArrayList<>());
+        List<Integer> thinking = Collections.synchronizedList(new ArrayList<>());
         AgentRunner runner = new AgentRunner() {
             @Override public AgentType type() { return AgentType.CLAUDE; }
             @Override public void run(AgentRunRequest req, AgentEventSink sink, Cancellation c) {
                 systemPrompts.add(req.systemPrompt());
+                thinking.add(req.thinkingTokens());
                 sink.emit(new AgentEvent(req.sessionId(), null, 0, AgentEventType.RESULT, "好了。", Instant.now()));
             }
         };
@@ -1378,6 +2032,7 @@ class TaskServiceTest {
         Task task = tasks.findTask(id).orElseThrow();
 
         systemPrompts.clear();
+        thinking.clear();
         service.harnessHost.turn(task, "开发", "s-dev", true, "dev", new Cancellation());
         service.harnessHost.reviewTurn(task, null, "审查", "s-review", "review", new Cancellation());
         service.harnessHost.turnOn(task, null, "检查", "s-check", "check", new Cancellation());
@@ -1389,6 +2044,8 @@ class TaskServiceTest {
         assertThat(systemPrompts.subList(1, 3)).allSatisfy(p -> assertThat(p)
                 .contains("## 项目共同上下文（项目「看板」）", "金额两位小数")
                 .doesNotContain("你是「", "这个任务由你自己执行", "人设：严谨的工程师", "你的记忆", "记忆：用户偏好中文"));
+        // A judging turn (review, check) thinks at most this much; the turn that does the work has no cap.
+        assertThat(thinking).containsExactly(null, TaskService.REVIEW_THINKING_TOKENS, TaskService.REVIEW_THINKING_TOKENS);
     }
 
     @Test
@@ -1463,4 +2120,30 @@ class TaskServiceTest {
                 .isIn(com.superagent.core.task.TaskStatus.STOPPED, com.superagent.core.task.TaskStatus.DONE);
         assertThat(tasks.findTask(running).orElseThrow().createdBy()).isEqualTo("bob");
     }
+    @Test
+    void ownComputerTasksUseOnlyEnabledTaskModels() {
+        InMemoryTaskStore tasks = new InMemoryTaskStore();
+        AgentRunner runner = new AgentRunner() {
+            @Override public AgentType type() { return AgentType.CLAUDE; }
+            @Override public void run(AgentRunRequest req, AgentEventSink sink, Cancellation c) { }
+        };
+        TaskService service = service(runner, tasks);
+        service.setModelSelection(new com.superagent.core.task.TaskModelSelector() {
+            @Override public boolean enabled() { return true; }
+            @Override public List<ModelOption> taskModels() { return List.of(new ModelOption("approved", "claude")); }
+            @Override public Optional<com.superagent.core.task.TaskModelChoice> choose(Task t) { return Optional.empty(); }
+            @Override public Optional<com.superagent.core.task.TaskModelChoice> escalate(Task t, String failure) { return Optional.empty(); }
+        }, null);
+        var places = org.mockito.Mockito.mock(com.superagent.worker.hub.RunLocations.class);
+        org.mockito.Mockito.when(places.decideForTask(org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any()))
+                .thenReturn(com.superagent.worker.hub.RunLocations.MY_COMPUTER);
+        service.setRunLocations(places);
+        service.useScheduler(() -> { });
+        String id = service.create(briefFor("create", "claude", null)).id();
+        assertThat(tasks.findTask(id).orElseThrow().model()).isEqualTo("approved");
+        assertThatThrownBy(() -> service.create(briefFor("blocked", "claude", "unlisted")))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("未允许用于任务");
+    }
+
 }

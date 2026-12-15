@@ -1,6 +1,7 @@
 package com.superagent.platform.tenant;
 
 import com.superagent.core.error.ConflictException;
+import com.superagent.core.tenant.Company;
 import com.superagent.core.tenant.TenantContext;
 import com.superagent.core.user.User;
 import com.superagent.core.user.UserSource;
@@ -20,8 +21,9 @@ import java.util.regex.Pattern;
 /**
  * Organizations: anyone can register one with its name and an English name, and gets its admin account with a
  * generated password, shown once. The English name is the organization's identifier: what everyone types at sign-in
- * to say which organization they belong to, and the admin's username. There is no built-in account, and all
- * organizations are equal.
+ * to say which organization they belong to, and the admin's username. All organizations are equal, except the platform
+ * operator's ({@link Company#DEFAULT_ID}: it manages the platform's Workers), which nobody can register: its admin is
+ * made by {@link #ensureOperator} on the first start.
  */
 @Service
 public class OrganizationService {
@@ -31,7 +33,7 @@ public class OrganizationService {
     /** The English name: lowercase letters, digits and inner hyphens; starts with a letter. */
     static final Pattern SHORT_NAME = Pattern.compile("[a-z][a-z0-9-]{1,30}[a-z0-9]");
     private static final Set<String> RESERVED = Set.of("admin", "api", "www", "root", "system", "login", "mcp",
-            "static", "support", "help", "default", "platform");
+            "static", "support", "help", "default", "platform", Company.DEFAULT_ID);
     private static final String PASSWORD_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
 
     private final CompanyService companies;
@@ -81,16 +83,44 @@ public class OrganizationService {
             throw new IllegalArgumentException("英文名「" + org + "」是保留词，请换一个");
         }
         String password = newPassword();
+        User owner = admin(org, clean, password);
         synchronized (this) {
             if (companies.exists(org)) {
                 throw new ShortNameTakenException(org);
             }
-            companies.create(org, clean);
-            TenantContext.run(org, () -> users.save(admin(org, clean, password)));
+            companies.create(org, clean, owner.id());
+            TenantContext.run(org, () -> users.save(owner));
         }
-        log.info("organization {} ({}) registered", org, clean);
+        log.info("organization {} ({}) registered, owner {}", org, clean, owner.id());
         return new Registered(org, clean, org, password);
     }
+
+    /**
+     * The platform operator's organization and its admin, made when it has nobody yet; the admin's password, or empty
+     * when it already had someone.
+     */
+    public synchronized java.util.Optional<String> ensureOperator() {
+        String org = Company.DEFAULT_ID;
+        if (!companies.exists(org)) {
+            String password = newPassword();
+            User owner = admin(org, OPERATOR_NAME, password);
+            companies.create(org, OPERATOR_NAME, owner.id());
+            TenantContext.run(org, () -> users.save(owner));
+            log.info("platform operator's organization created: {}, owner {}", org, owner.id());
+            return java.util.Optional.of(password);
+        }
+        if (!TenantContext.call(org, users::listUsers).isEmpty()) {
+            return java.util.Optional.empty();
+        }
+        String password = newPassword();
+        User admin = admin(org, OPERATOR_NAME, password);
+        companies.assignOwnerIfAbsent(org, admin.id());
+        TenantContext.run(org, () -> users.save(admin));
+        log.info("platform operator's admin created: organization {}, username {}", org, org);
+        return java.util.Optional.of(password);
+    }
+
+    static final String OPERATOR_NAME = "平台运营方";
 
     private User admin(String org, String orgName, String password) {
         Instant now = Instant.now();

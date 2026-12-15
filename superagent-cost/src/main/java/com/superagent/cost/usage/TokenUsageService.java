@@ -4,16 +4,18 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.superagent.api.usage.UsageDtos;
 import com.superagent.core.agent.Agent;
 import com.superagent.core.agent.AgentStore;
+import com.superagent.core.gateway.GatewayReportMode;
+import com.superagent.core.gateway.GatewayReportPolicy;
 import com.superagent.core.usage.TokenUsage;
 import com.superagent.core.usage.UsageContext;
 import com.superagent.core.usage.UsageRecord;
 import com.superagent.core.usage.UsageRecorder;
 import com.superagent.core.usage.UsageStore;
-import com.superagent.core.user.User;
 import com.superagent.core.user.UserStore;
 import com.superagent.cost.ModelPriceService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
@@ -34,7 +36,7 @@ import java.util.function.Function;
  * bill differently), kept with each record so past totals don't shift.
  */
 @Service
-public class TokenUsageService implements UsageRecorder {
+public class TokenUsageService implements UsageRecorder, com.superagent.core.usage.UsageSpend {
 
     private static final Logger log = LoggerFactory.getLogger(TokenUsageService.class);
     /** Without a listed cache price: what the main vendors charge relative to input (reads ~10%, writes 1.25×, 1h 2×). */
@@ -53,14 +55,60 @@ public class TokenUsageService implements UsageRecorder {
 
     private final com.superagent.core.task.TaskStore tasks;
     private com.superagent.core.task.TaskLinkStore links; // null in tests: no subtasks
-    private com.superagent.core.project.ProjectAccess projects; // null in tests / when projects aren't wired
-    private com.superagent.core.project.ProjectStore projectStore;
+    private GatewayReportPolicy reportPolicy; // null in tests / no gateway: LEGACY
+    private com.superagent.core.project.ProjectAccess projects; // null in tests: no project on the records
+    private com.superagent.core.project.ProjectStore projectStore; // null in tests: projects show by id
+    private com.superagent.platform.quota.UserQuotaService userQuotas; // null in tests: no personal limits
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setUserQuotas(com.superagent.platform.quota.UserQuotaService userQuotas) {
+        this.userQuotas = userQuotas;
+    }
     private com.superagent.platform.provider.ProviderService providers; // null in tests: no model status to keep
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     void setProviders(com.superagent.platform.provider.ProviderService providers) {
         this.providers = providers;
+    }
+
+    private com.superagent.platform.settings.SettingsService settings; // null in tests: amounts stay in USD
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setSettings(com.superagent.platform.settings.SettingsService settings) {
+        this.settings = settings;
+    }
+
+    /** The company's currency for showing money, and how many of it one USD is. */
+    record Display(String currency, double rate) {
+        static final Display USD = new Display(com.superagent.platform.settings.SettingsService.USD, 1);
+
+        Double amount(Double usd) {
+            return usd == null ? null : usd * rate;
+        }
+
+        UsageDtos.Total total(UsageDtos.Total t) {
+            return t == null ? null : t.withDisplay(currency, amount(t.costUsd()));
+        }
+
+        List<UsageDtos.Total> totals(List<UsageDtos.Total> list) {
+            return list == null ? null : list.stream().map(this::total).toList();
+        }
+    }
+
+    /** Amounts are only shown in another currency, never kept in one: a setting that can't be read leaves them in USD. */
+    Display display() {
+        if (settings == null) {
+            return Display.USD;
+        }
+        try {
+            if (!com.superagent.platform.settings.SettingsService.CNY.equals(settings.displayCurrency())) {
+                return Display.USD;
+            }
+            return new Display(com.superagent.platform.settings.SettingsService.CNY, settings.cnyExchangeRate().doubleValue());
+        } catch (RuntimeException e) {
+            log.warn("Could not read the usage display currency, showing USD: {}", e.toString());
+            return Display.USD;
+        }
     }
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
@@ -69,13 +117,36 @@ public class TokenUsageService implements UsageRecorder {
     }
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
-    void setProjects(com.superagent.core.project.ProjectAccess projects) {
-        this.projects = projects;
+    void setGatewayReport(ObjectProvider<GatewayReportPolicy> policy) {
+        this.reportPolicy = policy == null ? null : policy.getIfAvailable();
+    }
+
+    /** Tests wire report mode without Spring. */
+    void setGatewayReportForTest(GatewayReportPolicy policy) {
+        this.reportPolicy = policy;
+    }
+
+    private ObjectProvider<com.superagent.core.usage.OwnAccountBilling> ownAccounts;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setOwnAccountBilling(ObjectProvider<com.superagent.core.usage.OwnAccountBilling> ownAccounts) {
+        this.ownAccounts = ownAccounts;
+    }
+
+    /** No company setting to ask (a test, a deployment without employees' computers): the default, the company's. */
+    private boolean companyPaysOwnAccounts() {
+        com.superagent.core.usage.OwnAccountBilling b = ownAccounts == null ? null : ownAccounts.getIfAvailable();
+        return b == null || b.companyPays();
     }
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     void setProjectStore(com.superagent.core.project.ProjectStore projectStore) {
         this.projectStore = projectStore;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setProjects(com.superagent.core.project.ProjectAccess projects) {
+        this.projects = projects;
     }
 
     /**
@@ -130,6 +201,11 @@ public class TokenUsageService implements UsageRecorder {
 
     @Override
     public Double record(UsageContext context, String tokensJson) {
+        return record(context, tokensJson, com.superagent.core.usage.RunMeter.Stats.NONE);
+    }
+
+    @Override
+    public Double record(UsageContext context, String tokensJson, com.superagent.core.usage.RunMeter.Stats stats) {
         List<TokenUsage> used;
         try {
             used = List.of(json.readValue(tokensJson, TokenUsage[].class));
@@ -138,17 +214,25 @@ public class TokenUsageService implements UsageRecorder {
             return null;
         }
         Instant now = Instant.now();
-        String projectId = projectOf(context);
         Double total = null;
+        String project = projectOf(context);
+        // On a computer's own sign-in: the company's spend unless it said otherwise, then priced like any other run.
+        boolean theirs = context.localAccount() && !companyPaysOwnAccounts();
+        boolean first = true;
         for (TokenUsage u : used) {
             if (u.nothingUsed()) {
                 continue;
             }
-            Double usd = cost(u);
+            // On an employee's own account their plan prices it (Qoder in its own credits): tokens only, no estimate.
+            Double usd = theirs ? null : u.credits() != null ? creditCost(u.credits()) : cost(u);
+            // The run's tools and time go on its first model only, so adding records up counts them once.
             store.save(new UsageRecord(UUID.randomUUID().toString(), now, context.user(), context.source(),
-                    context.agentId(), context.taskId(), projectId, context.sessionId(), context.cli(), u.model(),
-                    u.input(), u.cacheRead(), u.cacheWrite(), u.cacheWrite1h(), u.output(), u.reasoning(),
-                    u.contextTokens(), usd, u.cliCostUsd()));
+                    context.agentId(), context.taskId(), context.sessionId(), context.cli(), u.model(), u.input(),
+                    u.cacheRead(), u.cacheWrite(), u.cacheWrite1h(), u.output(), u.reasoning(), u.contextTokens(), usd,
+                    theirs ? null : u.cliCostUsd(), context.messageId(), project, context.step(), u.requests(),
+                    first ? stats.toolCalls() : 0, first ? stats.durationMs() : 0, stats.outcome(), context.runId(),
+                    theirs ? UsageRecord.LOCAL : usd == null ? UsageRecord.UNPRICED : null, u.credits()));
+            first = false;
             if (usd != null) {
                 total = (total == null ? 0 : total) + usd;
             }
@@ -157,14 +241,39 @@ public class TokenUsageService implements UsageRecorder {
                 providers.answered(context.cli(), u.model());
             }
         }
+        if (userQuotas != null && context.user() != null && !SYSTEM.equals(context.user())) {
+            try {
+                userQuotas.afterUsage(context.user()); // their spend moved: tell them when a level is crossed
+            } catch (RuntimeException e) {
+                log.warn("could not update {}'s quota after a run: {}", context.user(), e.getMessage());
+            }
+        }
         return total;
+    }
+
+    @Override
+    public void recordMissing(UsageContext context, String model, com.superagent.core.usage.RunMeter.Stats stats) {
+        boolean theirs = context.localAccount() && !companyPaysOwnAccounts();
+        store.save(new UsageRecord(UUID.randomUUID().toString(), Instant.now(), context.user(), context.source(),
+                context.agentId(), context.taskId(), context.sessionId(), context.cli(), model, 0, 0, 0, 0, 0, 0, 0,
+                null, null, context.messageId(), projectOf(context), context.step(), 0, stats.toolCalls(),
+                stats.durationMs(), "usage_missing", context.runId(), theirs ? UsageRecord.LOCAL : null));
     }
 
     @Override
     public void recordCost(UsageContext context, String model, double usd) {
         store.save(new UsageRecord(UUID.randomUUID().toString(), Instant.now(), context.user(), context.source(),
-                context.agentId(), context.taskId(), projectOf(context), context.sessionId(), context.cli(), model,
-                0, 0, 0, 0, 0, 0, 0, usd, null));
+                context.agentId(), context.taskId(), context.sessionId(), context.cli(), model, 0, 0, 0, 0, 0, 0, 0, usd,
+                null, null, projectOf(context), null, 0, 0, 0, null, context.runId()));
+    }
+
+    /** USD for credits at the company's Qoder credit price (kept in CNY); null until one is set. */
+    Double creditCost(double credits) {
+        if (settings == null) {
+            return null;
+        }
+        return settings.qoderCreditPriceCny()
+                .map(cny -> credits * cny.doubleValue() / settings.cnyExchangeRate().doubleValue()).orElse(null);
     }
 
     /** USD by list price; null when the model has none. */
@@ -184,22 +293,182 @@ public class TokenUsageService implements UsageRecorder {
 
     // --- reading ---
 
+    /** What each of these replies of {@code agentId}'s chat cost; replies with no record are left out. */
+    public List<UsageDtos.Turn> forReplies(String agentId, java.util.Collection<String> messageIds) {
+        Map<String, List<UsageRecord>> byMessage = new java.util.LinkedHashMap<>();
+        store.forMessages(messageIds).stream().filter(r -> agentId.equals(r.agentId()))
+                .forEach(r -> byMessage.computeIfAbsent(r.messageId(), k -> new ArrayList<>()).add(r));
+        List<UsageDtos.Turn> out = new ArrayList<>();
+        Display display = byMessage.isEmpty() ? Display.USD : display();
+        byMessage.forEach((id, rows) -> {
+            boolean partial = rows.stream().anyMatch(r -> r.costUsd() == null && (r.total() > 0 || "usage_missing".equals(r.outcome())));
+            Double usd = rows.stream().allMatch(r -> r.costUsd() == null) ? null
+                    : rows.stream().map(UsageRecord::costUsd).filter(java.util.Objects::nonNull).mapToDouble(Double::doubleValue).sum();
+            out.add(new UsageDtos.Turn(id, usd, partial, rows.stream().mapToLong(UsageRecord::total).sum(),
+                    rows.stream().mapToLong(UsageRecord::contextTokens).max().orElse(0),
+                    rows.stream().mapToInt(UsageRecord::requests).sum(), rows.stream().mapToInt(UsageRecord::toolCalls).sum(),
+                    rows.stream().mapToLong(UsageRecord::durationMs).sum(), rows.get(rows.size() - 1).outcome(),
+                    rows.stream().map(UsageRecord::model).filter(java.util.Objects::nonNull).distinct().toList(),
+                    parts(rows), display.currency(), display.amount(usd)));
+        });
+        return out;
+    }
+
+    /** The rows' tokens and, where every row is priced, their cost, by kind of token. */
+    UsageDtos.Parts parts(List<UsageRecord> rows) {
+        long in = 0, write = 0, read = 0, outTokens = 0;
+        double[] usd = new double[4];
+        boolean priced = true;
+        for (UsageRecord r : rows) {
+            in += r.input();
+            write += r.cacheWrite();
+            read += r.cacheRead();
+            outTokens += r.output(); // as cost() bills it
+            Optional<ModelPriceService.Price> found = r.model() == null ? Optional.empty() : prices.price(r.model());
+            if (found.isEmpty()) {
+                priced = false;
+                continue;
+            }
+            ModelPriceService.Price p = found.get();
+            double readPrice = p.cacheRead() != null ? p.cacheRead() : p.input() * CACHE_READ;
+            double writePrice = p.cacheWrite() != null ? p.cacheWrite() : p.input() * CACHE_WRITE;
+            long hour = Math.min(r.cacheWrite1h(), r.cacheWrite());
+            usd[0] += r.input() * p.input() / 1_000_000;
+            usd[1] += ((r.cacheWrite() - hour) * writePrice + hour * p.input() * CACHE_WRITE_1H) / 1_000_000;
+            usd[2] += r.cacheRead() * readPrice / 1_000_000;
+            usd[3] += r.output() * p.output() / 1_000_000;
+        }
+        return priced ? new UsageDtos.Parts(in, write, read, outTokens, usd[0], usd[1], usd[2], usd[3])
+                : new UsageDtos.Parts(in, write, read, outTokens, null, null, null, null);
+    }
+
     public UsageDtos.Task forTask(String taskId) {
         // A complex task's cost is its own runs plus every subtask's.
         List<String> kids = links == null ? List.of() : links.children(taskId);
         List<UsageRecord> records = new java.util.ArrayList<>(store.forTask(taskId));
         kids.forEach(k -> records.addAll(store.forTask(k)));
+        records.removeIf(r -> UsageContext.SOURCE_GATEWAY.equals(r.source()));
+        // A historical unpriced alias can be shown using a reference price without changing stored spend or quotas.
+        records.replaceAll(this::withReferenceEstimate);
         records.sort(Comparator.comparing(UsageRecord::at));
         Map<String, String> agentNames = agentNames();
         List<UsageDtos.Total> byTask = kids.isEmpty() ? List.of() : group(records, UsageRecord::taskId,
                 id -> id.equals(taskId) ? "" : tasks.findTask(id).map(com.superagent.core.task.Task::title).orElse(id));
+        List<UsageDtos.Total> byStep = records.stream().allMatch(r -> r.step() == null) ? List.of()
+                : group(records, r -> r.step() == null ? "" : r.step(), s -> s);
+        Display d = display();
         return new UsageDtos.Task(records.stream().map(r -> row(r, agentNames)).toList(),
-                group(records, UsageRecord::model, m -> m), total(records), byTask);
+                d.totals(group(records, UsageRecord::model, m -> m)), d.total(total(records)), d.totals(byTask),
+                d.totals(byStep), d.currency(), d.rate());
+    }
+
+    private UsageRecord withReferenceEstimate(UsageRecord r) {
+        if (r.costUsd() != null || r.localAccount() || r.model() == null || r.total() == 0) return r;
+        Optional<ModelPriceService.Price> price = prices.price(r.model());
+        if (price.isEmpty() || price.get().source() == null || !price.get().source().startsWith("reference:")) return r;
+        TokenUsage tokens = new TokenUsage(r.model(), r.input(), r.cacheRead(), r.cacheWrite(), r.cacheWrite1h(),
+                r.output(), r.reasoning(), null, r.contextTokens(), r.requests());
+        Double estimate = cost(tokens);
+        if (estimate == null) return r;
+        return new UsageRecord(r.id(), r.at(), r.user(), r.source(), r.agentId(), r.taskId(), r.sessionId(), r.cli(),
+                r.model(), r.input(), r.cacheRead(), r.cacheWrite(), r.cacheWrite1h(), r.output(), r.reasoning(),
+                r.contextTokens(), estimate, r.cliCostUsd(), r.messageId(), r.projectId(), r.step(), r.requests(),
+                r.toolCalls(), r.durationMs(), r.outcome(), r.runId(), r.account());
+    }
+
+    /**
+     * Every record from {@code from} to {@code to} as CSV (UTF-8 with a BOM, so spreadsheets read the Chinese):
+     * {@code user}'s own, or everyone's (null). For checking against a provider's bill.
+     */
+    public String exportCsv(String user, Instant from, Instant to, ZoneId zone) {
+        Map<String, String> agentNames = agentNames();
+        Map<String, String> people = new java.util.HashMap<>();
+        users.listUsers().forEach(u -> people.put(u.id(), u.displayName() == null ? u.username() : u.displayName()));
+        Map<String, String> titles = new java.util.HashMap<>();
+        java.time.format.DateTimeFormatter at = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(zone);
+        StringBuilder csv = new StringBuilder("\uFEFFtime,person,use,agent,task,project,step,cli,model,input,cache_read,"
+                + "cache_write,output,reasoning,total,cost_usd,cli_cost_usd,model_calls,tool_calls,peak_context,duration_s,"
+                + "outcome,message_id,task_id,credits\n");
+        for (UsageRecord r : store.between(user, from, to)) {
+            if (UsageContext.SOURCE_GATEWAY.equals(r.source())) {
+                continue; // shadow rows stay in the store for recon; ordinary CSV matches the usage page
+            }
+            String title = r.taskId() == null ? "" : titles.computeIfAbsent(r.taskId(),
+                    id -> tasks.findTask(id).map(com.superagent.core.task.Task::title).orElse(""));
+            String project = r.projectId() == null ? "" : projectStore == null ? r.projectId()
+                    : projectStore.find(r.projectId()).map(com.superagent.core.project.Project::name).orElse(r.projectId());
+            List<Object> cells = List.of(at.format(r.at()), people.getOrDefault(r.user(), String.valueOf(r.user())), r.source(),
+                    r.agentId() == null ? "" : agentNames.getOrDefault(r.agentId(), r.agentId()), title, project,
+                    nz(r.step()), nz(r.cli()), nz(r.model()), r.input(), r.cacheRead(), r.cacheWrite(), r.output(), r.reasoning(),
+                    r.total(), r.costUsd() == null ? "" : r.costUsd(), r.cliCostUsd() == null ? "" : r.cliCostUsd(), r.requests(),
+                    r.toolCalls(), r.contextTokens(), r.durationMs() / 1000, nz(r.outcome()), nz(r.messageId()), nz(r.taskId()),
+                    r.credits() == null ? "" : r.credits());
+            csv.append(cells.stream().map(c -> csvCell(String.valueOf(c))).collect(java.util.stream.Collectors.joining(","))).append('\n');
+        }
+        return csv.toString();
+    }
+
+    private static String nz(String s) {
+        return s == null ? "" : s;
+    }
+
+    /** Quoted when it must be; a leading = + - @ is defused so a spreadsheet doesn't run it as a formula. */
+    static String csvCell(String v) {
+        String s = !v.isEmpty() && "=+-@".indexOf(v.charAt(0)) >= 0 && !v.matches("-?[0-9.]+") ? "'" + v : v;
+        return s.contains(",") || s.contains("\"") || s.contains("\n") ? "\"" + s.replace("\"", "\"\"") + "\"" : s;
+    }
+
+    /** Every model by what was spent on it from {@code from} to {@code to}, the system's own checks included. */
+    public UsageDtos.ModelsPage models(Instant from, Instant to, int page, int size) {
+        List<UsageRecord> records = store.between(null, from, to);
+        List<UsageDtos.Total> ranked = new ArrayList<>(group(records, UsageRecord::model, m -> m));
+        ranked.sort(Comparator.comparing((UsageDtos.Total t) -> t.costUsd() == null ? -1 : t.costUsd()).reversed()
+                .thenComparing(Comparator.comparingLong(UsageDtos.Total::total).reversed()));
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        ranked.forEach(t -> seen.add(t.key()));
+        prices.candidates().stream().map(ModelPriceService.Candidate::id).filter(id -> !seen.contains(id)).sorted()
+                .forEach(id -> ranked.add(sum(id, id, List.of())));
+        int pageSize = Math.max(1, Math.min(size, 100));
+        int pages = Math.max(1, (ranked.size() + pageSize - 1) / pageSize);
+        int current = Math.min(Math.max(1, page), pages);
+        Display d = display();
+        return new UsageDtos.ModelsPage(d.totals(ranked.stream().skip((long) (current - 1) * pageSize).limit(pageSize).toList()),
+                ranked.size(), current, pageSize, total(records).costUsd(), d.currency(), d.rate());
+    }
+
+    /**
+     * Every person in the company ranked by what they spent from {@code from} to {@code to}, those who spent nothing
+     * included (last, by name), one page at a time.
+     */
+    public UsageDtos.PeoplePage people(Instant from, Instant to, int page, int size) {
+        List<UsageRecord> records = store.between(null, from, to).stream().filter(r -> !SYSTEM.equals(r.user())).toList();
+        java.time.Duration span = java.time.Duration.between(from, to);
+        List<UsageRecord> before = store.between(null, from.minus(span), from).stream().filter(r -> !SYSTEM.equals(r.user())).toList();
+        Map<String, String> names = new java.util.HashMap<>();
+        List<com.superagent.core.user.User> all = users.listUsers();
+        all.forEach(u -> names.put(u.id(), u.displayName() == null ? u.username() : u.displayName()));
+        List<UsageDtos.Person> ranked = new ArrayList<>(UsageAnalysis.people(records, before,
+                lookup(agentNames(), new java.util.HashMap<>(), names)));
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        ranked.forEach(p -> seen.add(p.user()));
+        all.stream().filter(u -> !seen.contains(u.id()))
+                .sorted(Comparator.comparing(u -> names.getOrDefault(u.id(), u.id())))
+                .forEach(u -> ranked.add(new UsageDtos.Person(u.id(), names.get(u.id()), null, null, 0, 0, null, 0, null,
+                        null, 0, 0, 0, null)));
+        int pageSize = Math.max(1, Math.min(size, 100));
+        int pages = Math.max(1, (ranked.size() + pageSize - 1) / pageSize);
+        int current = Math.min(Math.max(1, page), pages);
+        Double usd = records.stream().allMatch(r -> r.costUsd() == null) ? null
+                : records.stream().map(UsageRecord::costUsd).filter(java.util.Objects::nonNull).mapToDouble(Double::doubleValue).sum();
+        Display d = display();
+        return new UsageDtos.PeoplePage(ranked.stream().skip((long) (current - 1) * pageSize).limit(pageSize).toList(),
+                ranked.size(), current, pageSize, usd, d.currency(), d.rate());
     }
 
     /** Usage from {@code from} to {@code to}: {@code user}'s own, or everyone's (null) with a breakdown by person. */
     public UsageDtos.Summary summary(String user, Instant from, Instant to, ZoneId zone) {
-        List<UsageRecord> records = store.between(user, from, to);
+        GatewayReportMode mode = activeReportMode();
+        List<UsageRecord> records = loadForReport(mode, user, from, to);
         Map<String, String> agentNames = agentNames();
         Map<String, String> names = new java.util.HashMap<>();
         if (user == null) {
@@ -220,6 +489,7 @@ public class TokenUsageService implements UsageRecorder {
         List<UsageDtos.Total> byTask = group(forTasks, r -> root.apply(r.taskId()), id -> titles.get(id) == null ? "" : titles.get(id));
         List<UsageDtos.Total> byAgent = group(forAgents, r -> r.agentId() == null ? "" : r.agentId(),
                 a -> a.isEmpty() ? "" : agentNames.getOrDefault(a, ""));
+        // Gateway settlements lack task/agent ids: they land in agentTotal (taskId null) under the payer.
         Map<String, String> projectNames = projectNames(user);
         boolean adminView = user == null;
         List<UsageDtos.Total> byProject = group(people, r -> r.projectId() == null ? "" : r.projectId(),
@@ -234,11 +504,59 @@ public class TokenUsageService implements UsageRecorder {
                     // Personal view: hide live names for projects the viewer is no longer in.
                     return adminView ? id : "";
                 });
-        return new UsageDtos.Summary(from, to, total(records), total(forTasks), total(forAgents), byDay,
-                latestFirst(byTask), byAgent, group(records, UsageRecord::model, m -> m),
-                user == null ? group(people, r -> r.user() == null ? "" : r.user(), u -> names.getOrDefault(u, u)) : List.of(),
-                byProject,
-                total(forSystem), group(forSystem, r -> r.source() + "|" + r.model(), k -> k));
+        java.time.Duration span = java.time.Duration.between(from, to);
+        List<UsageRecord> before = loadForReport(mode, user, from.minus(span), from).stream()
+                .filter(r -> !SYSTEM.equals(r.user())).toList();
+        UsageDtos.Total system = total(forSystem);
+        UsageDtos.Analysis analysis = UsageAnalysis.analyze(people, before,
+                user == null && system.costUsd() != null ? system.costUsd() : 0, lookup(agentNames, titles, names), user == null);
+        if (user == null && !forSystem.isEmpty()) {
+            // The company view's "where it went" shows the system's own checks too: nobody's, but still the company's money.
+            List<UsageDtos.Total> bySource = new ArrayList<>(group(records, UsageRecord::source, s -> s));
+            bySource.sort(Comparator.comparing((UsageDtos.Total t) -> t.costUsd() == null ? -1 : t.costUsd()).reversed());
+            analysis = new UsageDtos.Analysis(analysis.previous(), bySource, analysis.byProject(), analysis.top(),
+                    analysis.insights(), analysis.metrics(), analysis.people());
+        }
+        Display d = display();
+        UsageDtos.Analysis shown = analysis == null ? null : new UsageDtos.Analysis(d.total(analysis.previous()),
+                d.totals(analysis.bySource()), d.totals(analysis.byProject()), analysis.top(), analysis.insights(),
+                analysis.metrics(), analysis.people());
+        return new UsageDtos.Summary(from, to, d.total(total(records)), d.total(total(forTasks)), d.total(total(forAgents)),
+                d.totals(byDay), d.totals(latestFirst(byTask)), d.totals(byAgent), d.totals(group(records, UsageRecord::model, m -> m)),
+                user == null ? d.totals(group(people, r -> r.user() == null ? "" : r.user(), u -> names.getOrDefault(u, u))) : List.of(),
+                d.totals(byProject), d.total(system), d.totals(group(forSystem, r -> r.source() + "|" + r.model(), k -> k)), shown,
+                mode.name(), d.currency(), d.rate(),
+                d.total(total(records.stream().filter(UsageRecord::localAccount).toList())));
+    }
+
+    /**
+     * Product reports always use the CLI (and other non-gateway) rows. Saved {@code GATEWAY_PRIMARY} /
+     * {@code SHADOW} settings are ignored so an upgrade after the quota-ledger split cannot change billed totals;
+     * shadow rows remain in the store for reconciliation.
+     */
+    private GatewayReportMode activeReportMode() {
+        return GatewayReportMode.LEGACY;
+    }
+
+    private List<UsageRecord> loadForReport(GatewayReportMode mode, String user, Instant from, Instant to) {
+        return store.between(user, from, to).stream()
+                .filter(r -> !UsageContext.SOURCE_GATEWAY.equals(r.source()))
+                // A historical unpriced alias shows the same reference price the task page does, so the pages agree.
+                .map(this::withReferenceEstimate)
+                .toList();
+    }
+
+    /**
+     * What a person's runs cost in a window, priced as the usage page prices them: an unpriced model still uses up
+     * their month, or a model with no price would be free and the quota would never bite.
+     */
+    @Override
+    public double spend(String user, Instant from, Instant to) {
+        return store.between(user, from, to).stream()
+                .filter(r -> !r.localAccount())
+                .map(this::withReferenceEstimate)
+                .map(UsageRecord::costUsd).filter(java.util.Objects::nonNull)
+                .mapToDouble(Double::doubleValue).sum();
     }
 
     /**
@@ -260,6 +578,47 @@ public class TokenUsageService implements UsageRecorder {
         return names;
     }
 
+    /** Names, tiers and the standard model's price, as the analysis reads them. */
+    private UsageAnalysis.Lookup lookup(Map<String, String> agentNames, Map<String, String> titles, Map<String, String> names) {
+        List<ModelPriceService.Candidate> offered = prices.candidates();
+        Map<String, String> tiers = new java.util.HashMap<>();
+        offered.forEach(c -> tiers.put(c.id(), ModelPriceService.TIERS.get(c.rank())));
+        String standard = ModelPriceService.fallbackOrder(offered).stream().filter(id -> "standard".equals(tiers.get(id)))
+                .findFirst().orElse(null);
+        Map<String, String> people = new java.util.HashMap<>(names);
+        if (people.isEmpty()) {
+            users.listUsers().forEach(u -> people.put(u.id(), u.displayName() == null ? u.username() : u.displayName()));
+        }
+        return new UsageAnalysis.Lookup() {
+            @Override public String agentName(String agentId) { return agentNames.getOrDefault(agentId, ""); }
+            @Override public String taskTitle(String taskId) {
+                return titles.computeIfAbsent(taskId, id -> tasks.findTask(id).map(com.superagent.core.task.Task::title).orElse(""));
+            }
+            @Override public String taskKind(String taskId) {
+                return tasks.findTask(taskId).map(com.superagent.core.task.Task::flow).orElse("");
+            }
+            @Override public String userName(String user) { return user == null ? "" : people.getOrDefault(user, user); }
+            @Override public String projectName(String projectId) {
+                return projectStore == null ? projectId
+                        : projectStore.find(projectId).map(com.superagent.core.project.Project::name).orElse(projectId);
+            }
+            @Override public String tier(String model) { return model == null ? null : tiers.get(model); }
+            @Override public String standardModel() { return standard; }
+            @Override public Double onStandard(UsageRecord r) {
+                return standard == null ? null : cost(new TokenUsage(standard, r.input(), r.cacheRead(), r.cacheWrite(),
+                        r.cacheWrite1h(), r.output(), r.reasoning(), null));
+            }
+        };
+    }
+
+    static UsageDtos.Total totalOf(List<UsageRecord> records) {
+        return total(records);
+    }
+
+    static UsageDtos.Total sumOf(String key, String label, List<UsageRecord> records) {
+        return sum(key, label, records);
+    }
+
     private static List<UsageDtos.Total> latestFirst(List<UsageDtos.Total> rows) {
         return rows.stream().sorted(Comparator.comparing(UsageDtos.Total::lastAt, Comparator.nullsLast(Comparator.reverseOrder()))).toList();
     }
@@ -272,10 +631,15 @@ public class TokenUsageService implements UsageRecorder {
         return names;
     }
 
-    private static UsageDtos.Row row(UsageRecord r, Map<String, String> agentNames) {
+    private UsageDtos.Row row(UsageRecord r, Map<String, String> agentNames) {
+        String reference = r.costUsd() == null || r.model() == null ? null : prices.price(r.model())
+                .map(ModelPriceService.Price::source).filter(source -> source != null && source.startsWith("reference:"))
+                .map(source -> source.substring("reference:".length())).orElse(null);
         return new UsageDtos.Row(r.at(), r.source(), r.user(), r.agentId(),
                 r.agentId() == null ? null : agentNames.get(r.agentId()), r.cli(), r.model(), r.input(), r.cacheRead(),
-                r.cacheWrite(), r.output(), r.reasoning(), r.total(), r.costUsd(), r.cliCostUsd(), r.taskId());
+                r.cacheWrite(), r.output(), r.reasoning(), r.total(), r.costUsd(), r.cliCostUsd(), r.taskId(), r.messageId(),
+                r.projectId(), r.step(), r.requests(), r.toolCalls(), r.durationMs(), r.contextTokens(), r.outcome(), reference,
+                r.unpriced());
     }
 
     /** Totals per key, the most tokens first. */

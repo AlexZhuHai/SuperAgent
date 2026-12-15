@@ -6,6 +6,7 @@ import com.superagent.core.connector.ConnectorCredentialStore;
 import com.superagent.core.connector.ConnectorStore;
 import com.superagent.core.task.TaskStore;
 import com.superagent.core.task.TaskPhaseStore;
+import com.superagent.core.user.UserIdentityStore;
 import com.superagent.core.user.UserStore;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
@@ -86,8 +87,38 @@ public class JdbcStorageConfiguration {
         }
 
         @Bean
+        com.superagent.core.verification.VerificationStore mysqlVerificationStore(JdbcTemplate mysqlJdbcTemplate) {
+            return new MysqlVerificationStore(mysqlJdbcTemplate);
+        }
+
+        @Bean
+        com.superagent.core.audit.AuditEventStore mysqlAuditEventStore(JdbcTemplate mysqlJdbcTemplate) {
+            return new MysqlAuditEventStore(mysqlJdbcTemplate);
+        }
+
+        @Bean
         UserStore mysqlUserStore(JdbcTemplate mysqlJdbcTemplate) {
             return new MysqlUserStore(mysqlJdbcTemplate);
+        }
+
+        @Bean
+        UserIdentityStore mysqlUserIdentityStore(JdbcTemplate mysqlJdbcTemplate) {
+            return new MysqlUserIdentityStore(mysqlJdbcTemplate);
+        }
+
+        @Bean
+        com.superagent.core.token.ApiTokenStore mysqlApiTokenStore(JdbcTemplate mysqlJdbcTemplate) {
+            return new MysqlApiTokenStore(mysqlJdbcTemplate);
+        }
+
+        @Bean
+        com.superagent.core.invitation.InvitationStore mysqlInvitationStore(JdbcTemplate mysqlJdbcTemplate) {
+            return new MysqlInvitationStore(mysqlJdbcTemplate);
+        }
+
+        @Bean
+        com.superagent.core.mfa.MfaStore mysqlMfaStore(JdbcTemplate mysqlJdbcTemplate) {
+            return new MysqlMfaStore(mysqlJdbcTemplate);
         }
     }
 

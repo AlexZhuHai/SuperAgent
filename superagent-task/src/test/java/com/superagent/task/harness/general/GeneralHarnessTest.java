@@ -5,9 +5,9 @@ import com.superagent.core.chat.Cancellation;
 import com.superagent.core.task.Task;
 import com.superagent.core.task.TaskSource;
 import com.superagent.core.task.TaskStatus;
-import com.superagent.task.harness.HarnessHost;
-import com.superagent.task.harness.HarnessRun;
-import com.superagent.task.harness.HarnessState;
+import com.superagent.plugin.api.HarnessHost;
+import com.superagent.plugin.api.HarnessRun;
+import com.superagent.plugin.api.HarnessState;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
@@ -87,7 +87,6 @@ class GeneralHarnessTest {
         }
         @Override public Optional<String> connectorToken(String connectorId, String owner) { return Optional.empty(); }
         @Override public Optional<String> connectorSite(String connectorId, String owner) { return Optional.empty(); }
-        @Override public List<Path> localRoots() { return List.of(); }
         @Override public Path workRoot() { return Path.of("."); }
     }
 
@@ -144,6 +143,17 @@ class GeneralHarnessTest {
         // No VERDICT line counts as a fail; what is still open is listed for the user.
         assertThat(s.checks).extracting(HarnessState.CheckRound::verdict).containsExactly("FAIL", "FAIL", "FAIL");
         assertThat(host.asks).singleElement().asString().contains("第 3 段是编的", "VERDICT", "确认交付");
+        // What advancement reads: why it stopped, and the reply that sends it round once more (never a "deliver").
+        assertThat(s.waitKind).isEqualTo(com.superagent.core.advancement.WaitKind.CHECK_EXHAUSTED.name());
+        assertThat(s.retryReply).isEqualTo(GeneralPrompts.ANOTHER_ROUND);
+        assertThat(GeneralPrompts.approves(s.retryReply)).isFalse();
+
+        Host again = new Host();
+        again.verdict = r -> r <= 3 ? "1. ❌ 只覆盖了一半\n2. ✅ 可以\nVERDICT: FAIL" : "1. ✅ 全了\n2. ✅ 可以\nVERDICT: PASS";
+        HarnessState other = drive(again, null);
+        harness.drive(new HarnessRun(again, task(), other, other.retryReply, new Cancellation()));
+        assertThat(again.executes).isEqualTo(4); // advancement's reply is another round, not delivery as is
+        assertThat(again.status).isEqualTo(TaskStatus.DONE);
 
         harness.drive(new HarnessRun(host, task(), s, "确认交付", new Cancellation()));
         assertThat(host.status).isEqualTo(TaskStatus.DONE);
@@ -178,6 +188,21 @@ class GeneralHarnessTest {
     }
 
     @Test
+    void theSameFailureTwiceInARowIsCountedSoItIsNotRunAgainBlind() {
+        Host host = new Host();
+        HarnessState s = harness.start(task(), (String) null);
+        HarnessState.Step step = s.current();
+        HarnessRun run = new HarnessRun(host, task(), s, null, new Cancellation());
+
+        run.fail(step, "开发这一步没有改任何文件", false);
+        assertThat(step.failedRetries).isZero(); // the first failure: a retry may be worth it
+        run.fail(step, "开发这一步没有改任何文件", false);
+        assertThat(step.failedRetries).isEqualTo(1); // same words, same failure: stop retrying it blindly
+        run.fail(step, "另一个原因", false);
+        assertThat(step.failedRetries).isZero(); // a different failure is news
+    }
+
+    @Test
     void withNoFilesToHandOverTheFinalReplyIsChecked() {
         Host host = new Host();
         host.checklist = "## 交付物\n- 调研结论 | 回复\n\n## 验收标准\n1. 给出三家竞品的定价\n";
@@ -203,7 +228,7 @@ class GeneralHarnessTest {
     }
 
     private HarnessState drive(Host host, String reply) {
-        HarnessState s = harness.start(task(), null);
+        HarnessState s = harness.start(task(), (String) null);
         s.conversation = "task-session";
         harness.drive(new HarnessRun(host, task(), s, reply, new Cancellation()));
         return s;

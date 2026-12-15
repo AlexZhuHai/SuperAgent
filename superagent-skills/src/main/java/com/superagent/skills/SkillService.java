@@ -44,10 +44,9 @@ import java.util.stream.Stream;
  * company's (everyone sees it, only administrators change it). Skill text lives in the DB; images on disk
  * under {@code superagent.skill.dir/<companyId>/<skillId>/images/}.
  *
- * <p>At run time skills are offered by <em>progressive disclosure</em>: {@link #install} copies the
- * run's skills into its workspace ({@code .superagent/skills/<id>/SKILL.md} + images) and returns a
- * short index — one line per skill, name + when to use it — for the system prompt. The agent reads
- * a skill's full text only when its work matches, so unused skills cost one line, not a document.
+ * <p>At run time skills are offered by <em>progressive disclosure</em>: {@link #index} gives a short index — one line
+ * per skill, name + when to use it + id — for the system prompt. The agent reads a skill's full text (skill_get) only
+ * when its work matches, so unused skills cost one line, not a document.
  */
 @Service
 public class SkillService {
@@ -61,6 +60,19 @@ public class SkillService {
     private final SystemSettingStore settings;
     private final UserStore users;
     private final Path root;
+    private com.superagent.core.audit.AuditRecorder audit; // null in tests: nothing to record
+    /** Built-ins the plugins bring (the writing plugin's work types and genre standards). */
+    private List<com.superagent.plugin.api.BuiltInSkills> plugins = List.of();
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setPlugins(List<com.superagent.plugin.api.BuiltInSkills> plugins) {
+        this.plugins = List.copyOf(plugins);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setAudit(com.superagent.core.audit.AuditRecorder audit) {
+        this.audit = audit;
+    }
 
     @org.springframework.beans.factory.annotation.Autowired
     public SkillService(SkillStore store, SystemSettingStore settings, UserStore users,
@@ -91,12 +103,20 @@ public class SkillService {
     public SkillDto create(SkillRequest req, String user) {
         Skill s = insert(req, target(req.space(), user), user);
         log.info("skill {} ({}) created by {} in {}", s.id(), s.name(), user, s.space());
+        record(user, "skill.create", s.id(), s.name(), "space=" + s.space());
         return toDto(s, editableBy(user));
     }
 
     /** Only those who may write the skill's layer may change it — or move it to another layer they may write. */
     public SkillDto update(String id, SkillRequest req, String user) {
         Skill cur = writable(id, user);
+        boolean builtIn = isBuiltIn(cur);
+        if (builtIn && req.name() != null && !name(req.name()).equals(cur.name())) {
+            throw new SkillForbiddenException("内置 skill 不能改名（平台按名字使用它）：可以改内容，或者禁用");
+        }
+        if (builtIn && req.space() != null && !COMPANY.equals(target(req.space(), user))) {
+            throw new SkillForbiddenException("内置 skill 只能是公司级的");
+        }
         Skill s = new Skill(cur.id(),
                 req.name() == null ? cur.name() : name(req.name()),
                 req.description() == null ? cur.description() : text(req.description(), 500, "description"),
@@ -106,16 +126,50 @@ public class SkillService {
                 req.enabled() == null ? cur.enabled() : req.enabled(),
                 false, cur.createdBy(), user, cur.createdAt(), Instant.now());
         store.save(s);
+        record(user, "skill.update", s.id(), s.name(), "space=" + s.space());
         return toDto(s, editableBy(user));
     }
 
     public void delete(String id, String user) {
-        store.save(writable(id, user).withDeleted(user));
+        Skill s = deletable(id, user);
+        store.save(s.withDeleted(user));
+        record(user, "skill.delete", s.id(), s.name(), "space=" + s.space());
     }
 
     /** The skill {@code user} may delete, by name: fails the same way {@link #delete} would. */
     public String requireDeletable(String id, String user) {
-        return writable(id, user).name();
+        return deletable(id, user).name();
+    }
+
+    private void record(String actor, String action, String id, String name, String detail) {
+        if (audit != null && actor != null) {
+            audit.record(actor, action, "skill", id, name, detail);
+        }
+    }
+
+    private Skill deletable(String id, String user) {
+        Skill s = writable(id, user);
+        if (isBuiltIn(s)) {
+            throw new SkillForbiddenException("「" + s.name() + "」是内置 skill，不能删除：不想用可以禁用");
+        }
+        return s;
+    }
+
+    /**
+     * One the platform looks up by name: a company skill with a built-in name, whoever made it — a company that wrote
+     * its own copy before it was built in keeps that copy, now built in.
+     */
+    boolean isBuiltIn(Skill s) {
+        String name = s.name().strip();
+        return ownerOf(s) == null && builtIns().stream().anyMatch(b -> b.name().equals(name));
+    }
+
+    /** Every built-in: the platform's own writing standards, then what each plugin brings. */
+    List<SkillRequest> builtIns() {
+        List<SkillRequest> out = new java.util.ArrayList<>(GenreSeeds.ALL);
+        plugins.forEach(p -> p.skills().forEach(seed -> out.add(new SkillRequest(seed.name(), seed.description(), seed.category(),
+                seed.content(), true, "company"))));
+        return out;
     }
 
     // --- images ---
@@ -226,52 +280,33 @@ public class SkillService {
                 .filter(s -> s.enabled() && !s.deleted() && readable.test(s)).toList();
     }
 
-    // --- run-time install ---
+    // --- run-time index ---
 
     /**
-     * Writes {@code skills} into the run's workspace (replacing whatever an earlier run left) and
-     * returns the system-prompt index, or null when there are none. Never fails the run: a skill
-     * that can't be installed is just left out.
+     * The system-prompt index of a run's skills (v0.4 §3: only text goes in with the instruction), or null when there
+     * are none: one line each, name, when to use it and id; the agent reads a skill's full text with skill_get when its
+     * work matches. A run without the platform's tools can't, so it's given the full texts instead.
      */
-    public String install(String workspaceDir, List<Skill> skills, boolean canManage) {
-        if (workspaceDir == null) {
-            return null;
-        }
-        Path superagentDir = Path.of(workspaceDir).resolve(".superagent");
-        Path skillsDir = superagentDir.resolve("skills");
-        // The agent owns its workspace; refuse to write through a link it may have planted.
-        if (Files.isSymbolicLink(superagentDir) || Files.isSymbolicLink(skillsDir)) {
-            log.warn("workspace {}: .superagent is a symlink; skills not installed", workspaceDir);
-            return null;
-        }
-        deleteTree(skillsDir);
+    public String index(List<Skill> skills, boolean withTools) {
         if (skills.isEmpty()) {
-            return canManage ? manageHint() : null;
+            return withTools ? manageHint() : null;
         }
-        StringBuilder index = new StringBuilder("# Skills\n\nYou have these skills — working standards to follow. "
-                + "Before starting work that matches a skill's description, read its SKILL.md with your file-reading "
-                + "tool and follow it; images it references sit next to it under images/.\n\n");
-        for (Skill s : skills) {
-            try {
-                Path dir = skillsDir.resolve(s.id());
-                Files.createDirectories(dir.resolve("images"));
-                Files.writeString(dir.resolve("SKILL.md"), "# " + s.name() + "\n\n"
-                        + (s.description() == null ? "" : "> " + s.description() + "\n\n") + s.content(),
-                        StandardCharsets.UTF_8);
-                for (String image : images(s.id())) {
-                    Files.copy(imageDir(s.id()).resolve(image), dir.resolve("images").resolve(image));
-                }
-                index.append("- ").append(s.name())
-                        .append(s.description() == null ? "" : " — " + s.description())
-                        .append(" (").append(dir.resolve("SKILL.md")).append(")\n");
-            } catch (IOException e) {
-                log.warn("skill {} not installed into {}: {}", s.id(), workspaceDir, e.getMessage());
+        StringBuilder index = new StringBuilder("# Skills\n\nYou have these skills — working standards to follow. ");
+        if (!withTools) {
+            index.append("Follow the ones that match your work.\n");
+            for (Skill s : skills) {
+                index.append("\n## ").append(s.name()).append("\n\n")
+                        .append(s.description() == null ? "" : "> " + s.description() + "\n\n").append(s.content()).append('\n');
             }
+            return index.toString();
         }
-        if (canManage) {
-            index.append("\n").append(manageHint());
+        index.append("Before starting work that matches a skill's description, read it with skill_get (by its id) "
+                + "and follow it.\n\n");
+        for (Skill s : skills) {
+            index.append("- ").append(s.name()).append(s.description() == null ? "" : " — " + s.description())
+                    .append(" (id: ").append(s.id()).append(")\n");
         }
-        return index.toString();
+        return index.append("\n").append(manageHint()).toString();
     }
 
     private static String manageHint() {
@@ -434,23 +469,10 @@ public class SkillService {
         return c;
     }
 
-    private static void deleteTree(Path dir) {
-        if (!Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) {
-            return;
-        }
-        try (Stream<Path> all = Files.walk(dir)) { // doesn't follow links: a link is removed, not its target
-            for (Path p : all.sorted(Comparator.reverseOrder()).toList()) {
-                Files.delete(p);
-            }
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
-        }
-    }
-
     private SkillDto toDto(Skill s, Predicate<Skill> writable) {
         return new SkillDto(s.id(), s.name(), s.description(), s.category(), s.content(), s.enabled(),
                 ownerOf(s) == null ? COMPANY : PERSONAL,
-                writable.test(s), images(s.id()), s.createdBy(), s.updatedBy(), s.createdAt(), s.updatedAt());
+                writable.test(s), images(s.id()), s.createdBy(), s.updatedBy(), s.createdAt(), s.updatedAt(), isBuiltIn(s));
     }
 
     /** Examples on first start only; deleting them later doesn't bring them back. */
@@ -476,6 +498,62 @@ public class SkillService {
         Set<String> have = live().filter(s -> ownerOf(s) == null).map(Skill::name).collect(Collectors.toSet());
         GenreSeeds.ALL.stream().filter(seed -> !have.contains(seed.name())).forEach(seed -> insert(seed, COMPANY, "system"));
         settings.put(GENRES_SEEDED, "true");
+    }
+
+    /**
+     * Every start: each built-in skill is there. One deleted before they were built in comes back, switched on; one
+     * missing altogether is created. One a company switched off stays off.
+     */
+    @EventListener(CompanyStarted.class)
+    void ensureBuiltIns() {
+        List<Skill> all = store.list();
+        for (SkillRequest seed : builtIns()) {
+            List<Skill> same = all.stream().filter(s -> ownerOf(s) == null && s.name().strip().equals(seed.name())).toList();
+            Skill live = same.stream().filter(s -> !s.deleted()).findFirst().orElse(null);
+            if (live == null) {
+                Skill gone = same.stream().filter(s -> "system".equals(s.createdBy())).findFirst()
+                        .orElse(same.isEmpty() ? null : same.get(0));
+                if (gone != null) {
+                    live = new Skill(gone.id(), gone.name(), gone.description(), gone.category(), gone.content(), COMPANY,
+                            true, false, gone.createdBy(), "system", gone.createdAt(), Instant.now());
+                    store.save(live);
+                    log.info("built-in skill {} restored", gone.name());
+                } else {
+                    live = insert(seed, COMPANY, "system");
+                    log.info("built-in skill {} created", seed.name());
+                }
+            }
+            // Nobody has edited it since the platform wrote it: it follows the platform's newer text. Once a person
+            // changes it, it is theirs and stays as they left it.
+            if ("system".equals(live.updatedBy()) && (!live.content().equals(content(seed.content()))
+                    || !java.util.Objects.equals(live.description(), seed.description()))) {
+                live = new Skill(live.id(), live.name(), seed.description(), live.category(), content(seed.content()),
+                        live.space(), live.enabled(), false, live.createdBy(), "system", live.createdAt(), Instant.now());
+                store.save(live);
+                log.info("built-in skill {} updated to the platform's current text", live.name());
+            }
+            ensureImages(live);
+        }
+    }
+
+    /** The pictures a built-in skill's text refers to, put back when missing (a company's own copy may lack them). */
+    private void ensureImages(Skill s) {
+        java.util.Map<String, java.util.function.Supplier<byte[]>> wanted = new java.util.LinkedHashMap<>();
+        GenreSeeds.IMAGES.getOrDefault(s.name().strip(), List.of()).forEach(n -> wanted.put(n, () -> GenreSeeds.image(n)));
+        plugins.forEach(p -> p.skills().stream().filter(seed -> seed.name().equals(s.name().strip()))
+                .forEach(seed -> seed.images().forEach(n -> wanted.put(n, () -> p.image(n)))));
+        for (var image : wanted.entrySet()) {
+            Path file = imageDir(s.id()).resolve(image.getKey());
+            if (Files.exists(file)) {
+                continue;
+            }
+            try {
+                Files.createDirectories(file.getParent());
+                Files.write(file, image.getValue().get());
+            } catch (IOException e) {
+                throw new java.io.UncheckedIOException(e);
+            }
+        }
     }
 
     /**

@@ -27,8 +27,6 @@ import org.springframework.stereotype.Service;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -43,7 +41,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.stream.Stream;
 
 /**
  * Agents' long-term memory: one Markdown document per agent, kept with the agent; its owner can read and edit it
@@ -71,10 +68,22 @@ public class AgentMemoryService {
     private final Map<AgentType, AgentRunner> runners = new EnumMap<>(AgentType.class);
 
     private CredentialService credentials; // null in tests: runs use the server's environment
+    private com.superagent.platform.provider.ManagedRunFactory managedRuns;
+    private com.superagent.core.gateway.ModelRunLeaseService modelRunLeases;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     void setCredentials(CredentialService credentials) {
         this.credentials = credentials;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setManagedRuns(com.superagent.platform.provider.ManagedRunFactory managedRuns) {
+        this.managedRuns = managedRuns;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setModelRunLeases(com.superagent.core.gateway.ModelRunLeaseService modelRunLeases) {
+        this.modelRunLeases = modelRunLeases;
     }
     private final int minMessages;
     private final Duration settle;
@@ -102,7 +111,7 @@ public class AgentMemoryService {
 
     /** How many of the agent's files a new session is told about, and how much of the newest text ones it reads. */
     private static final int CARRIED_FILES = 20;
-    private static final int EXCERPTED_FILES = 3;
+    private static final int EXCERPTED_FILES = 1; // the rest are listed by path: the agent reads what it needs
     private static final int EXCERPT_CHARS = 6_000;
 
     public AgentMemoryService(AgentStore agents, ChatStore chats, AgentMemoryStateStore states,
@@ -113,7 +122,7 @@ public class AgentMemoryService {
                               @Value("${superagent.memory.agents-per-tick:3}") int perTick,
                               @Value("${superagent.memory.timezone:Asia/Shanghai}") String timezone,
                               @Value("${superagent.agent.session-failure-limit:10}") int failureLimit,
-                              @Value("${superagent.memory.carry-chars:60000}") int recentMessages,
+                              @Value("${superagent.memory.carry-chars:20000}") int recentMessages,
                               AgentLogService runLog) {
         this.agents = agents;
         this.chats = chats;
@@ -142,11 +151,6 @@ public class AgentMemoryService {
      * them. Messages in {@code exclude} (the one being sent now) are left out. Null when there is nothing at all.
      */
     public String context(Agent agent, Collection<String> exclude, String user) {
-        return context(agent, exclude, user, null);
-    }
-
-    /** As above, with {@code handoff} (a summary of the session just left) ahead of the recent messages. */
-    public String context(Agent agent, Collection<String> exclude, String user, String handoff) {
         String memory = read(agent);
         List<ChatMessage> all = messages(agent.id()).stream()
                 .filter(m -> exclude == null || !exclude.contains(m.id())).toList();
@@ -156,9 +160,6 @@ public class AgentMemoryService {
         if (memory != null && !memory.isBlank()) {
             parts.add(memory.strip());
         }
-        if (handoff != null && !handoff.isBlank()) {
-            parts.add("## 上一个会话的交接摘要（会话太长，已换到新会话；以此接着做）\n" + handoff.strip());
-        }
         if (!transcript.isBlank()) {
             parts.add("## 最近的对话（原文，从较早到最新；更早的对话用 chat_history_search / chat_history_read 查）\n" + transcript);
         }
@@ -166,6 +167,50 @@ public class AgentMemoryService {
             parts.add(madeFiles);
         }
         return parts.isEmpty() ? null : String.join("\n\n", parts);
+    }
+
+    /**
+     * What was said in the agent's conversation, in its other sessions, since {@code session}'s last turn: the part its
+     * CLI never saw. A shared agent's members each go on in a session on their own computer, so when one comes back the
+     * others' exchanges in between ride along with their message. Null when there were none.
+     */
+    public String missedSince(ChatSession session, java.util.function.Function<String, String> nameOf) {
+        if (session.agentId() == null || session.updatedAt() == null) {
+            return null;
+        }
+        Instant since = session.updatedAt();
+        List<ChatMessage> missed = chats.listSessionsByAgent(session.agentId()).stream()
+                .filter(s -> s.status() != SessionStatus.DELETED && !s.id().equals(session.id())
+                        && s.updatedAt() != null && s.updatedAt().isAfter(since))
+                .flatMap(s -> chats.listMessages(s.id()).stream())
+                .filter(m -> m.createdAt().isAfter(since))
+                .sorted(Comparator.comparing(ChatMessage::createdAt))
+                // Several people speak here: each message says who.
+                .map(m -> m.author() == null || m.content() == null ? m : new ChatMessage(m.id(), m.sessionId(), m.role(),
+                        "[" + nameOf.apply(m.author()) + "]：" + m.content(), m.createdAt(), m.author()))
+                .toList();
+        String transcript = missed.isEmpty() ? "" : AgentMemoryRules.carryOver(missed, zone, recentMessages);
+        return transcript.isBlank() ? null
+                : "## 你上次回复之后，这段对话里还有这些往来（原文，从早到晚；它们跑在别人的会话里，你还没看到）\n"
+                        + transcript + "\n\n## 现在这条消息\n";
+    }
+
+    /** Small startup context for interactive chats; full history/files remain available through scoped tools. */
+    public String chatContext(Agent agent, Collection<String> exclude) {
+        String remembered = chatMemory(agent);
+        List<ChatMessage> recent = messages(agent.id()).stream()
+                .filter(m -> exclude == null || !exclude.contains(m.id())).toList();
+        String transcript = AgentMemoryRules.chatCarryOver(recent, zone, Math.min(recentMessages, 2000));
+        if (transcript.isBlank()) return remembered;
+        String history = "## 最近对话（节选；完整内容用 chat_history_search / chat_history_read 查询）\n" + transcript;
+        return remembered == null ? history : remembered + "\n\n" + history;
+    }
+
+    public String chatMemory(Agent agent) {
+        String text = read(agent);
+        if (text == null || text.length() <= 3000) return text;
+        int end = Character.isHighSurrogate(text.charAt(2999)) ? 2999 : 3000;
+        return text.substring(0, end) + "\n（记忆节选；需要更多背景时通过记忆和历史查询工具读取。）";
     }
 
     /** The agent's files, newest first, and the start of the newest text ones: where its earlier work ended up. */
@@ -178,7 +223,7 @@ public class AgentMemoryService {
             return null;
         }
         StringBuilder sb = new StringBuilder("## 你的文件（「文件」里这个 Agent 的目录，最近的在前）\n"
-                + "之前任务和对话的成果大多在这些文件里。要用哪个，用 mcp__superagent__file_get 按 id 取到工作区再读。\n");
+                + "之前任务和对话的成果大多在这些文件里。要用哪个，用 file_pull 按 id 取到工作区再读（文本也可以用 file_read 直接读）。\n");
         java.time.format.DateTimeFormatter stamp = java.time.format.DateTimeFormatter.ofPattern("MM-dd HH:mm");
         for (com.superagent.core.file.WorkFile f : made) {
             sb.append("- ").append(f.name()).append(" · id ").append(f.id()).append(" · ")
@@ -434,6 +479,11 @@ public class AgentMemoryService {
         try {
             answer = summarize(agent, AgentMemoryRules.prompt(agent.name(), sorted, owned,
                     AgentMemoryRules.transcript(fresh, zone)));
+        } catch (NoMemoryModel e) {
+            log.info("memory of agent {} skipped: {}", agent.id(), e.getMessage());
+            runLog.warn(agent, AgentLogService.MEMORY, "本次记忆整理已跳过", e.getMessage());
+            backoff.put(agent.id(), Instant.now().plus(idle));
+            return;
         } catch (RuntimeException e) {
             log.warn("memory run for agent {} failed, retrying later: {}", agent.id(), e.getMessage());
             runLog.warn(agent, AgentLogService.MEMORY, "记忆沉淀失败，稍后重试", e.getMessage());
@@ -481,66 +531,45 @@ public class AgentMemoryService {
     }
 
 
-    /** Handoff summaries are only worth waiting for so long: the turn that triggers one is held up by it. */
-    public static final Duration HANDOFF_TIMEOUT = Duration.ofSeconds(90);
+    private com.superagent.core.worker.CliMachines machines; // null: runs with no workspace use this server's temp directory
 
-    /** One run of the cheapest model that can run (else the default), no tools, in a scratch directory; returns its final text. */
+    /** Which machine a run with no workspace of its own goes to (absent: this server, as always). */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setMachines(com.superagent.core.worker.CliMachines machines) {
+        this.machines = machines;
+    }
+
+    /** One run of the cheapest currently usable model, no tools, in a scratch directory. */
     String summarize(Agent agent, String prompt) {
         return runCheap(agent, prompt, com.superagent.core.usage.UsageContext.SOURCE_MEMORY, new Cancellation());
     }
 
-    /**
-     * A handoff summary of an old session for the next one, within {@code timeout}; null when it can't be made
-     * (the new session then starts from memory and recent messages alone). The reason is returned in {@code why}.
-     */
-    public String handoff(Agent agent, List<ChatMessage> session, Duration timeout, java.util.function.Consumer<String> why) {
-        String transcript = AgentMemoryRules.carryOver(session, zone, recentMessages);
-        if (transcript.isBlank()) {
-            why.accept("旧会话没有内容");
-            return null;
-        }
-        Cancellation cancel = new Cancellation();
-        java.util.concurrent.FutureTask<String> run = new java.util.concurrent.FutureTask<>(() ->
-                runCheap(agent, AgentMemoryRules.handoffPrompt(agent.name(), transcript),
-                        com.superagent.core.usage.UsageContext.SOURCE_SESSION_HANDOFF, cancel));
-        Thread worker = new Thread(TenantContext.wrap(run), "session-handoff");
-        worker.setDaemon(true);
-        worker.start();
-        try {
-            String out = run.get(timeout.toMillis(), java.util.concurrent.TimeUnit.MILLISECONDS);
-            if (out == null || out.isBlank()) {
-                why.accept("模型没有返回摘要");
-                return null;
-            }
-            return out.strip();
-        } catch (java.util.concurrent.TimeoutException e) {
-            cancel.cancel();
-            why.accept("生成超时（" + timeout.toSeconds() + " 秒）");
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            cancel.cancel();
-            why.accept("被中断");
-        } catch (java.util.concurrent.ExecutionException e) {
-            why.accept(String.valueOf(e.getCause() == null ? e.getMessage() : e.getCause().getMessage()));
-        }
-        return null;
+    private String runCheap(Agent agent, String prompt, String source, Cancellation cancellation) {
+        return runCheap(agent, prompt, source, cancellation, agent.owner(), null);
     }
 
-    private String runCheap(Agent agent, String prompt, String source, Cancellation cancellation) {
-        String model = (modelRouter == null ? java.util.Optional.<com.superagent.core.provider.ModelRouter.ModelChoice>empty()
-                : modelRouter.cheapest()).map(com.superagent.core.provider.ModelRouter.ModelChoice::model)
-                .orElseGet(settings::agentDefaultModel);
-        AgentType type = providers.cliFor(model).map(AgentType::fromString).filter(runners::containsKey)
-                .orElse(AgentType.CLAUDE);
-        AgentRunner runner = runners.get(type);
-        if (runner == null) {
-            throw new IllegalStateException("No runner for " + type);
-        }
-        Path scratch;
+    private String runCheap(Agent agent, String prompt, String source, Cancellation cancellation, String payerUserId,
+                            String turnId) {
+        var choice = memoryModel();
+        String model = choice.model();
+        AgentType type = choice.type();
+        com.superagent.runtime.workspace.Scratch scratch;
         try {
-            scratch = Files.createTempDirectory("sa-memory-");
+            // Where the payer's runs of this agent go: on their own computer, their CLI's own sign-in and default model.
+            scratch = com.superagent.runtime.workspace.Scratch.openFor(machines, payerUserId, agent.id(), type.cliName(),
+                    "memory-", cli -> AgentRunner.onOwnSignIn(runners, cli));
         } catch (IOException e) {
             throw new UncheckedIOException(e);
+        }
+        boolean own = scratch.ownComputer();
+        if (own) {
+            type = AgentType.fromString(scratch.cli());
+            model = null;
+        }
+        AgentRunner runner = runners.get(type);
+        if (runner == null) {
+            scratch.close();
+            throw new IllegalStateException("No runner for " + type);
         }
         StringBuilder text = new StringBuilder();
         AtomicReference<String> result = new AtomicReference<>();
@@ -553,22 +582,68 @@ public class AgentMemoryService {
                 default -> { /* no tools here; nothing else to keep */ }
             }
         };
+        com.superagent.core.gateway.ManagedRun managed = null;
         try {
-            runner.run(new AgentRunRequest(UUID.randomUUID().toString(), null, scratch.toString(), prompt, model,
-                    List.of(), false, null, null, List.of(), null,
-                    credentials == null ? null : credentials.current(type.cliName()).credential()),
-                    // Keeping an agent's memory is part of using it: on its owner.
-                    com.superagent.core.usage.UsageRecorder.tap(usage, new com.superagent.core.usage.UsageContext(agent.owner(),
-                            source, agent.id(), null, null, type.cliName()), sink),
+            String cli = type.cliName();
+            String tid = turnId == null || turnId.isBlank() ? "memory-" + UUID.randomUUID() : turnId;
+            if (managedRuns != null && !own) {
+                managed = managedRuns.open(cli, tid, payerUserId, model);
+            }
+            String managedRunId = managed != null && managed.managed() ? managed.credential().id() : null;
+            AgentRunRequest request = new AgentRunRequest(UUID.randomUUID().toString(), null, scratch.workspace(), prompt,
+                    model, List.of(), false, null, null, List.of(), null,
+                    own ? null : managed != null ? managed.credential()
+                            : (credentials == null ? null : credentials.current(cli, model).credential())).asTextOnly();
+            com.superagent.core.usage.UsageContext context = new com.superagent.core.usage.UsageContext(payerUserId,
+                    source, agent.id(), null, null, type.cliName(), managedRunId);
+            runner.run(own ? request.onLocalAccount() : request,
+                    com.superagent.core.usage.UsageRecorder.tap(usage, own ? context.onLocalAccount() : context, sink),
                     cancellation);
         } finally {
-            deleteQuietly(scratch);
+            if (managed != null) {
+                managed.close(modelRunLeases);
+            }
+            scratch.close();
         }
         String out = result.get() != null ? result.get() : text.toString();
         if (out.isBlank() && error.get() != null) {
             throw new IllegalStateException(error.get());
         }
         return out;
+    }
+
+    private record MemoryModel(String model, AgentType type) { }
+
+    private static final class NoMemoryModel extends RuntimeException {
+        NoMemoryModel() { super("没有可用的模型及凭证；请启用可用模型，配置健康的 Key 或启用已登录的本地 Codex。"); }
+    }
+
+    private MemoryModel memoryModel() {
+        var candidates = new java.util.LinkedHashSet<String>();
+        if (modelRouter != null) {
+            modelRouter.cheapest().map(com.superagent.core.provider.ModelRouter.ModelChoice::model).ifPresent(candidates::add);
+            candidates.addAll(modelRouter.chatModels());
+        }
+        // In isolated deployments without a router, validate the configured default in exactly the same way.
+        if (modelRouter == null && settings.agentDefaultModel() != null) candidates.add(settings.agentDefaultModel());
+        for (String model : candidates) {
+            if (model == null || model.isBlank()) continue;
+            var cli = providers.cliFor(model);
+            if (cli.isEmpty()) continue;
+            AgentType type = AgentType.fromString(cli.get());
+            if (!runners.containsKey(type)) continue;
+            if (credentials != null) {
+                if (!providers.canAuthenticate(cli.get())) continue;
+                try {
+                    var selected = credentials.current(cli.get(), model);
+                    if (selected.credential() != null && !credentials.hasHealthyKey(cli.get())) continue;
+                } catch (CredentialService.NoCompanyKeyException e) {
+                    continue;
+                }
+            }
+            return new MemoryModel(model, type);
+        }
+        throw new NoMemoryModel();
     }
 
     /**
@@ -603,11 +678,4 @@ public class AgentMemoryService {
         soon.shutdownNow();
     }
 
-    private static void deleteQuietly(Path dir) {
-        try (Stream<Path> paths = Files.walk(dir)) {
-            paths.sorted(Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
-        } catch (IOException ignored) {
-            // a leftover temp dir is the OS temp cleaner's job
-        }
-    }
 }

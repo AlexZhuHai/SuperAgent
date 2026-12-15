@@ -7,8 +7,8 @@ Object.assign(api, {
   taskTiming: id => fetch("/api/v1/tasks/" + encodeURIComponent(id) + "/timing").then(kbJson),
 });
 
-// The stages of a turn, in the order they happen; they add up to the whole.
-const TM_STAGES = ["prep", "retry", "startup", "model", "tools", "output", "save"];
+// Visible stages; save time remains included in the total, but is not shown as a separate stage.
+const TM_STAGES = ["prep", "retry", "dispatch", "startup", "model", "tools", "output"];
 
 function tmDuration(ms) {
   if (ms < 1000) return L("tm.s", { n: (ms / 1000).toFixed(1) });
@@ -18,7 +18,7 @@ function tmDuration(ms) {
   return m >= 60 ? L("tm.hm", { h: Math.floor(m / 60), m: m % 60 }) : L("tm.ms", { m, s });
 }
 
-const tmStageMs = t => ({ prep: t.prepMs, retry: t.retryMs, startup: t.startupMs, model: t.modelMs, tools: t.toolsMs,
+const tmStageMs = t => ({ prep: t.prepMs, retry: t.retryMs, dispatch: t.dispatchMs || 0, startup: t.startupMs, model: t.modelMs, tools: t.toolsMs,
   output: t.outputMs, save: t.saveMs });
 
 // One stacked bar: each stage's share of the turn.
@@ -118,6 +118,7 @@ async function attachTimings(agentId) {
   if (!agentId) return;
   const list = await api.agentTimings(agentId).catch(() => null);
   if (!list || activeAgentId !== agentId) return;
+  const pinned = atMessageBottom(240); // each line adds height under its reply
   list.forEach(t => {
     const msg = el.messages.querySelector('.msg[data-mid="' + CSS.escape(t.messageId) + '"]');
     if (!msg || msg.querySelector(".tm-line")) return;
@@ -139,6 +140,7 @@ async function attachTimings(agentId) {
     line.appendChild(btn);
     msg.appendChild(line);
   });
+  if (pinned) scrollToBottomSoon();
 }
 
 // ---------- the task's "Time" tab ----------
@@ -171,7 +173,7 @@ async function loadTaskTiming(id) {
   if (sum("wait_subtasks")) head.appendChild(stat(L("tm.waitSubtasks"), sum("wait_subtasks")));
 
   // All turns together: what the runs themselves spent their time on.
-  const parts = { prepMs: 0, retryMs: 0, startupMs: 0, modelMs: 0, toolsMs: 0, outputMs: 0, saveMs: 0, totalMs: 0 };
+  const parts = { prepMs: 0, retryMs: 0, dispatchMs: 0, startupMs: 0, modelMs: 0, toolsMs: 0, outputMs: 0, saveMs: 0, totalMs: 0 };
   const tools = new Map();
   turns.forEach(s => {
     Object.keys(parts).forEach(k => { parts[k] += s.turn[k] || 0; });

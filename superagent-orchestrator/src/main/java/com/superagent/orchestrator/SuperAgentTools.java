@@ -34,7 +34,7 @@ import java.util.Set;
 public class SuperAgentTools implements McpToolProvider {
 
     /** Every tool name, in the order they're listed; the round's CLI allowlist is built from this. */
-    static final List<String> NAMES = List.of("list_team", "list_skills", "list_projects", "propose_plan", "hire_member",
+    static final List<String> NAMES = List.of("list_team", "list_skills", "propose_plan", "hire_member",
             "update_member", "place_member", "assign_task", "list_assigned_tasks", "list_tasks", "get_task", "reply_task", "get_current_time",
             SuperAgentTools.TELL_USER);
 
@@ -51,9 +51,17 @@ public class SuperAgentTools implements McpToolProvider {
     private final SkillService skills;
     private final ObjectMapper mapper = new ObjectMapper();
 
+    private final com.superagent.task.TaskKinds kinds;
+
     public SuperAgentTools(SuperAgentService service, SkillService skills) {
+        this(service, skills, com.superagent.task.TaskKinds.core());
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public SuperAgentTools(SuperAgentService service, SkillService skills, com.superagent.task.TaskKinds kinds) {
         this.service = service;
         this.skills = skills;
+        this.kinds = kinds;
     }
 
     @Override
@@ -76,9 +84,8 @@ public class SuperAgentTools implements McpToolProvider {
 
     public ArrayNode list() {
         ArrayNode tools = mapper.createArrayNode();
-        tools.add(tool("list_team", "列出你的团队成员（用户的全部 Agent，不含你自己）：id、名称、所属项目、上级 Agent、人设、模型、技能。派活前先看能否复用。",
-                props()));
-        tools.add(tool("list_projects", "列出用户所在的项目：id、名称、状态、里面有哪些 Agent。招人或调整成员时要放进项目，先用它查项目 id。",
+        tools.add(tool("list_team", "列出你能指挥的全部 Agent（用户自己的 Agent，不含你自己）：id、名称、分组、是不是项目的主 Agent、人设、模型、技能。"
+                        + "Agent 之间没有上下级，都由你直接指挥。派活前先看能否复用。",
                 props()));
         tools.add(tool("list_skills", "列出可以绑定给成员的技能（id、名称、说明）。", props()));
 
@@ -91,44 +98,42 @@ public class SuperAgentTools implements McpToolProvider {
                 field("assignee", "string", "负责成员的名称（与 members 中的 name 一致）"),
                 field("brief", "string", "任务说明：目标、范围、交付物与验收标准"));
         tools.add(tool("propose_plan", "提交一个计划给用户确认（会替换之前未执行的计划）。用户在界面上点击「确认执行」后，"
-                        + "你才能招人、调整成员和派任务。",
+                        + "你才能新建、调整 Agent 和派任务。",
                 props(field("summary", "string", "你对用户目标的理解，以及整体做法（几句话）"),
                         array("members", "参与的成员", member), array("tasks", "拆分出的任务及负责人", task)),
                 "summary", "members", "tasks"));
-        tools.add(tool("hire_member", "（计划确认后）新增一名团队成员。",
-                props(field("name", "string", "成员名称"),
+        tools.add(tool("hire_member", "（计划确认后）新建一个 Agent。",
+                props(field("name", "string", "Agent 名称"),
                         field("persona", "string", "人设：角色定位、擅长什么、工作方式、交付标准"),
                         field("model", "string", "可选，模型 id；不填用系统默认"),
                         stringArray("skill_ids", "可选，要绑定的技能 id"),
-                        field("project_id", "string", "可选，放进哪个项目（项目 id，用 list_projects 查）；用户说了才填"),
-                        field("parent_id", "string", "可选，上级 Agent 的 id（用 list_team 查）：新成员挂在它下面；用户说了才填，不填就直接由你带领")),
+                        field("group", "string", "可选，放进用户左侧的哪个分组（分组名，没有就新建）；用户说了才填")),
                 "name", "persona"));
         tools.add(tool("update_member", "（计划确认后）调整一名已有成员，只传要改的字段。",
                 props(field("id", "string", "成员 id"), field("name", "string", "新名称"),
                         field("persona", "string", "新人设"), field("model", "string", "新模型 id"),
                         stringArray("skill_ids", "新的技能 id 列表（整体替换）"),
-                        field("project_id", "string", "放进哪个项目（项目 id）；传 none 表示移出项目"),
-                        field("parent_id", "string", "上级 Agent 的 id；传 none 表示不设上级")),
+                        field("group", "string", "放进哪个分组（分组名，没有就新建）；传 none 表示移出分组")),
                 "id"));
-        tools.add(tool("place_member", "按用户的明确要求，调整一名已有成员（或用户自建的 Agent）的所属项目或上级 Agent，只传要改的字段；不需要先提交计划。",
-                props(field("id", "string", "成员 id（用 list_team 查）"),
-                        field("project_id", "string", "放进哪个项目（项目 id，用 list_projects 查）；传 none 表示移出项目"),
-                        field("parent_id", "string", "上级 Agent 的 id；传 none 表示不设上级")),
-                "id"));
-        tools.add(tool("assign_task", "（计划确认后）把一个任务派给某个成员，立即开始执行。完成、失败或需要确认时你会收到系统消息。",
+        tools.add(tool("place_member", "按用户的明确要求，把一个 Agent 放进用户左侧的某个分组（分组只是用户自己整理 Agent 的方式，不影响谁能做什么）；不需要先提交计划。",
+                props(field("id", "string", "Agent id（用 list_team 查）"),
+                        field("group", "string", "分组名，没有就新建；传 none 表示移出分组")),
+                "id", "group"));
+        tools.add(tool("assign_task", "（计划确认后）把一个任务派给某个成员，立即开始执行。它的进展、提问和结果平台会直接显示给用户。",
                 props(field("member_id", "string", "成员 id"), field("title", "string", "任务标题"),
                         field("brief", "string", "任务说明：目标、范围、交付物与验收标准"),
-                        field("kind", "string", com.superagent.task.TaskKinds.DESCRIPTION),
-                        field("after", "string", com.superagent.task.TaskWaits.DESCRIPTION)),
+                        field("kind", "string", kinds.description()),
+                        field("after", "string", com.superagent.task.TaskWaits.DESCRIPTION),
+                        field("run_on", "string", "在哪跑：cloud（云端）或 my_computer（用户自己的电脑）；用户没提就省略，按用户对这个成员的设置")),
                 "member_id", "title", "brief", "kind"));
         tools.add(tool("list_assigned_tasks", "列出你派出的、仍在跟进的任务及其状态。", props()));
         tools.add(tool("list_tasks", "列出用户的全部任务（不只是你派出的）：状态、进度、代码仓库，以及在等哪些任务完成。建任务前用它查有没有改同一处的任务。", props()));
         tools.add(tool("get_task", "查看一个任务的状态与进度，以及它在等哪些任务。", props(field("id", "string", "任务 id")), "id"));
-        tools.add(tool("reply_task", "回复一个正在等待确认的任务（你能自己判断的小问题）。",
+        tools.add(tool("reply_task", "回复一个正在等待确认的任务（你能自己判断的小问题）。编码任务不能用它：确认只能是用户本人的话。",
                 props(field("task_id", "string", "任务 id"), field("content", "string", "回复内容")),
                 "task_id", "content"));
         tools.add(tool("get_current_time", "返回当前时间。", props()));
-        tools.add(tool(TELL_USER, "（仅后台处理时可用）把用户需要知道的事发到你和用户的聊天里：任务完成或失败的汇报、需要用户拍板的事、紧急的事。"
+        tools.add(tool(TELL_USER, "（仅后台处理时可用）把用户需要知道的事发到你和用户的聊天里：需要用户拍板的事、紧急的事（任务的进展和结果平台自己会显示，不要发）。"
                         + "每条写清楚是什么事、结果或建议，用户不用再追问就能明白。不重要的事不要发。",
                 props(field("text", "string", "发给用户的话（Markdown）")), "text"));
         return tools;
@@ -144,14 +149,13 @@ public class SuperAgentTools implements McpToolProvider {
                 case "list_team" -> {
                     List<SuperAgentService.TeamMember> team = service.team(owner);
                     if (team.isEmpty()) {
-                        yield "团队还没有成员。";
+                        yield "用户还没有别的 Agent。";
                     }
-                    StringBuilder sb = new StringBuilder("团队成员（" + team.size() + " 人）：\n");
+                    StringBuilder sb = new StringBuilder("用户的 Agent（" + team.size() + " 个）：\n");
                     for (SuperAgentService.TeamMember m : team) {
                         sb.append("- ").append(m.id()).append(" | ").append(m.name())
-                                .append(m.hired() ? "（你招的）" : "（用户自建）")
-                                .append(m.project() == null ? "" : " | 项目 " + m.project())
-                                .append(m.parent() == null ? "" : " | 上级 " + m.parent())
+                                .append(m.group() == null ? "" : " | 分组 " + m.group())
+                                .append(m.leadOf() == null ? "" : " | 项目「" + m.leadOf() + "」的主 Agent")
                                 .append(" | 模型 ").append(m.model() != null ? m.model() : "系统默认")
                                 .append(m.skillIds().isEmpty() ? "" : " | 技能 " + String.join(",", m.skillIds()))
                                 .append("\n  人设：").append(m.persona() != null ? oneLine(m.persona()) : "（未设置）")
@@ -173,47 +177,30 @@ public class SuperAgentTools implements McpToolProvider {
                     SuperAgentPlanDto plan = service.proposePlan(owner, text(args, "summary"),
                             members(args.path("members")), assignments(args.path("tasks")));
                     yield "计划 #" + plan.id() + " 已提交，等待用户在界面上点击「确认执行」。"
-                            + "请在回复里简要说明这个计划。确认之前不要调用招人、调整或派任务的工具。";
+                            + "请在回复里简要说明这个计划。确认之前不要调用新建、调整 Agent 或派任务的工具。";
                 }
                 case "hire_member" -> {
                     Agent a = service.hire(owner, text(args, "name"), text(args, "persona"), null,
-                            text(args, "model"), strings(args.path("skill_ids")), text(args, "project_id"), text(args, "parent_id"));
-                    yield "已招入成员 " + a.name() + "（id " + a.id() + "），" + service.describePlace(owner, a.id()) + "。";
+                            text(args, "model"), strings(args.path("skill_ids")), text(args, "group"));
+                    yield "已新建 Agent " + a.name() + "（id " + a.id() + "），" + service.describePlace(owner, a.id()) + "。";
                 }
                 case "update_member" -> {
                     Agent a = service.adjust(owner, required(args, "id"), text(args, "name"), text(args, "persona"),
                             text(args, "model"), args.has("skill_ids") ? strings(args.path("skill_ids")) : null);
-                    String project = text(args, "project_id");
-                    String parent = text(args, "parent_id");
-                    if (project != null || parent != null) {
-                        service.place(owner, a.id(), project, parent);
+                    String group = text(args, "group");
+                    if (group != null) {
+                        service.place(owner, a.id(), group);
                     }
                     yield "已更新成员 " + a.name() + "，" + service.describePlace(owner, a.id()) + "。";
                 }
                 case "place_member" -> {
-                    String project = text(args, "project_id");
-                    String parent = text(args, "parent_id");
-                    if (project == null && parent == null) {
-                        throw new IllegalArgumentException("project_id 和 parent_id 至少给一个");
-                    }
-                    Agent a = service.place(owner, required(args, "id"), project, parent);
+                    Agent a = service.place(owner, required(args, "id"), required(args, "group"));
                     yield "已调整「" + a.name() + "」，" + service.describePlace(owner, a.id()) + "。";
-                }
-                case "list_projects" -> {
-                    var list = service.projects(owner);
-                    if (list.isEmpty()) {
-                        yield "用户还不在任何项目里。需要的话请用户先在「项目」页面新建项目。";
-                    }
-                    StringBuilder sb = new StringBuilder();
-                    list.forEach(p -> sb.append("- ").append(p.id()).append(" | ").append(p.name())
-                            .append("archived".equals(p.status()) ? "（已归档，不能放入 Agent）" : "")
-                            .append(" | ").append(p.agentIds().size()).append(" 个 Agent\n"));
-                    yield sb.toString();
                 }
                 case "assign_task" -> {
                     String taskId = service.assign(owner, required(args, "member_id"), text(args, "title"),
-                            text(args, "brief"), grant.messageId(), com.superagent.task.TaskKinds.require(args),
-                            com.superagent.task.TaskWaits.parse(args));
+                            text(args, "brief"), grant.messageId(), kinds.require(args),
+                            com.superagent.task.TaskWaits.parse(args), CodeSpec.of(args));
                     yield "已派出任务 " + taskId + "，正在执行。结束后你会收到系统消息。";
                 }
                 case "list_assigned_tasks" -> {

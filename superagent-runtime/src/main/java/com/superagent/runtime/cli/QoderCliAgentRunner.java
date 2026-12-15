@@ -5,12 +5,12 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.superagent.core.chat.AgentRunRequest;
 import com.superagent.core.chat.AgentType;
 import com.superagent.core.chat.RunCredential;
+import com.superagent.core.process.Placeholders;
+import com.superagent.core.process.StagedFile;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -69,13 +69,31 @@ public class QoderCliAgentRunner extends JsonLineCliRunner {
         super(command, timeoutSeconds);
     }
 
+    /**
+     * A conversation's CLI stays running between its turns (each message on stdin as stream-json, as Claude Code's):
+     * starting it again costs seconds every turn, most on an employee's computer.
+     */
+    @org.springframework.beans.factory.annotation.Autowired
+    void setKept(@Value("${superagent.agent.qoder.kept.enabled:true}") boolean enabled,
+                 @Value("${superagent.agent.qoder.kept.idle-minutes:10}") long idleMinutes,
+                 @Value("${superagent.agent.qoder.kept.max:20}") int max,
+                 org.springframework.beans.factory.ObjectProvider<com.superagent.runtime.mcp.McpGrants> grants) {
+        keepOverStreamJson(enabled, grants.getIfAvailable(), idleMinutes, max);
+    }
+
+    /** Takes the platform's tools as a flag on each run, so the CLI's own login on the machine is enough. */
+    @Override
+    public boolean runsOnOwnSignIn() {
+        return true;
+    }
+
     @Override
     public AgentType type() {
         return AgentType.QODER;
     }
 
     @Override
-    protected List<String> buildCommand(AgentRunRequest request, String resumeId, List<Path> cleanup) throws IOException {
+    protected List<String> buildCommand(AgentRunRequest request, String resumeId, List<StagedFile> staged) throws IOException {
         List<String> cmd = new ArrayList<>(List.of(command(), "-p", "--output-format", "stream-json",
                 "--include-partial-messages"));
         if (request.model() != null && !request.model().isBlank()) {
@@ -84,7 +102,7 @@ public class QoderCliAgentRunner extends JsonLineCliRunner {
         if (resumeId != null) {
             cmd.addAll(List.of("--resume", resumeId));
         } else if (request.systemPromptWithMemory() != null && !request.systemPromptWithMemory().isBlank()) {
-            cmd.addAll(List.of("--append-system-prompt", request.systemPromptWithMemory()));
+            cmd.addAll(List.of("--append-system-prompt", notAnOption(request.systemPromptWithMemory())));
         }
         // The CLI's own permission model: full pass only when asked for, otherwise the allowlist it was given
         // (the CN CLI takes the allowlist comma-separated).
@@ -97,32 +115,37 @@ public class QoderCliAgentRunner extends JsonLineCliRunner {
         }
         String mcp = request.mcpConfig();
         if (mcp != null && !mcp.isBlank()) {
-            Path file = Files.createTempFile("superagent-qoder-mcp-", ".json");
-            cleanup.add(file);
-            Files.writeString(file, mcp);
-            cmd.addAll(List.of("--mcp-config", file.toString(), "--strict-mcp-config"));
+            staged.add(StagedFile.text(Placeholders.run("mcp.json"), mcp));
+            cmd.addAll(List.of("--mcp-config", Placeholders.run("mcp.json"), "--strict-mcp-config"));
         }
-        cmd.addAll(List.of(request.prompt()));   // -p takes the prompt as its argument
-        return cmd;
+        return cmd; // the prompt goes on stdin: in argv one starting with "-" is taken for an unknown option
+    }
+
+    /**
+     * The CLI reads any argument starting with "-" as an option, even an option's value and even after "--": such a
+     * value (memory opening with "---") goes with a leading newline.
+     */
+    static String notAnOption(String value) {
+        return value.startsWith("-") ? "\n" + value : value;
     }
 
     @Override
     protected String stdin(AgentRunRequest request, String resumeId) {
-        return null;   // the prompt is in argv
+        return request.prompt(); // the system prompt travels in --append-system-prompt
     }
 
     @Override
-    protected Map<String, String> environment(AgentRunRequest request) throws IOException {
+    protected Map<String, String> environment(AgentRunRequest request) {
         Map<String, String> env = credentialEnv(request.credential());
-        Path config = configDir(request);
-        Files.createDirectories(config);
-        env.put(CONFIG_DIR_ENV, config.toString());
+        if (!request.localAccount()) {
+            env.put(CONFIG_DIR_ENV, configDir(request)); // on their own computer: their own ~/.qoder-cn and its login
+        }
         return env;
     }
 
     /** The CLI's own config, isolated per session so the operator's {@code ~/.qoder-cn} stays untouched. */
-    static Path configDir(AgentRunRequest request) {
-        return Path.of(request.workspaceDir(), ".superagent", "qoder-home", request.sessionId());
+    static String configDir(AgentRunRequest request) {
+        return sessionState(request, "qoder-home");
     }
 
     @Override
@@ -130,6 +153,7 @@ public class QoderCliAgentRunner extends JsonLineCliRunner {
         ClaudeStreamParser claude = new ClaudeStreamParser();
         return new LineParser() {
             private JsonNode usage;
+            private JsonNode modelUsage;
 
             @Override
             public List<Line> parse(String line) {
@@ -138,6 +162,7 @@ public class QoderCliAgentRunner extends JsonLineCliRunner {
                         JsonNode root = JSON.readTree(line);
                         if ("result".equals(root.path("type").asText()) && root.path("usage").isObject()) {
                             usage = root.path("usage");
+                            modelUsage = root.path("modelUsage").isObject() ? root.path("modelUsage") : null;
                         }
                     } catch (Exception ignored) {
                         // not JSON: the Claude parser skips it too
@@ -146,13 +171,29 @@ public class QoderCliAgentRunner extends JsonLineCliRunner {
                 return claude.parse(line).map(e -> List.of(new Line(e.type(), e.payload()))).orElse(List.of());
             }
 
+            /**
+             * The CN CLI bills in credits and reports its tokens as 0: its result names each model it ran on (the
+             * model it really used, e.g. "auto", not the one asked for) with that model's credits.
+             */
             @Override
             public List<com.superagent.core.usage.TokenUsage> tokens(String model) {
+                if (modelUsage != null && modelUsage.size() > 0) {
+                    List<com.superagent.core.usage.TokenUsage> out = new java.util.ArrayList<>();
+                    modelUsage.properties().forEach(e -> out.add(byModel(e.getKey(), e.getValue())));
+                    return out;
+                }
                 return usage == null ? List.of()
                         : List.of(new com.superagent.core.usage.TokenUsage(model, Tokens.n(usage, "input_tokens"),
                                 Tokens.n(usage, "cache_read_input_tokens"), Tokens.n(usage, "cache_creation_input_tokens"),
                                 0, Tokens.n(usage, "output_tokens"), 0, null));
             }
         };
+    }
+
+    static com.superagent.core.usage.TokenUsage byModel(String model, JsonNode m) {
+        JsonNode c = m.path("credits");
+        return new com.superagent.core.usage.TokenUsage(model, Tokens.n(m, "inputTokens"), Tokens.n(m, "cacheReadInputTokens"),
+                Tokens.n(m, "cacheCreationInputTokens"), 0, Tokens.n(m, "outputTokens"), 0, null, 0, 0,
+                c.isNumber() && c.asDouble() > 0 ? c.asDouble() : null);
     }
 }

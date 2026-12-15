@@ -32,14 +32,23 @@
     <module>superagent-api</module>
     <module>superagent-storage</module>
     <module>superagent-runtime</module>
+    <module>superagent-worker-protocol</module>
+    <module>superagent-worker</module>
+    <module>superagent-worker-remote</module>
+    <module>superagent-worker-hub</module>
+    <module>superagent-worker-tck</module>
+    <module>superagent-plugin-api</module>
     <module>superagent-platform</module>
     <module>superagent-skills</module>
+    <module>superagent-worktypes</module>
     <module>superagent-files</module>
     <module>superagent-project</module>
     <module>superagent-glossary</module>
     <module>superagent-cost</module>
+    <module>superagent-gateway</module>
     <module>superagent-docs</module>
     <module>superagent-media</module>
+    <module>superagent-requirement</module>
     <module>superagent-agent</module>
     <module>superagent-task</module>
     <module>superagent-orchestrator</module>
@@ -47,6 +56,9 @@
     <module>superagent-handover</module>
     <module>superagent-web</module>
     <module>superagent-ui</module>
+    <module>superagent-plugins/coding</module>
+    <module>superagent-plugins/writing</module>
+    <module>superagent-plugins/complex</module>
     <module>superagent-server</module>
   </modules>
 
@@ -86,12 +98,62 @@
       </dependency>
       <dependency>
         <groupId>com.superagent</groupId>
+        <artifactId>superagent-worker-tck</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.superagent</groupId>
+        <artifactId>superagent-worker-protocol</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.superagent</groupId>
+        <artifactId>superagent-worker</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.superagent</groupId>
+        <artifactId>superagent-worker-remote</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.superagent</groupId>
+        <artifactId>superagent-worker-hub</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.superagent</groupId>
+        <artifactId>superagent-plugin-api</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.superagent</groupId>
+        <artifactId>superagent-plugin-coding</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.superagent</groupId>
+        <artifactId>superagent-plugin-writing</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.superagent</groupId>
+        <artifactId>superagent-plugin-complex</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.superagent</groupId>
         <artifactId>superagent-platform</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>
         <groupId>com.superagent</groupId>
         <artifactId>superagent-skills</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.superagent</groupId>
+        <artifactId>superagent-worktypes</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>
@@ -106,12 +168,22 @@
       </dependency>
       <dependency>
         <groupId>com.superagent</groupId>
+        <artifactId>superagent-requirement</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.superagent</groupId>
         <artifactId>superagent-glossary</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>
         <groupId>com.superagent</groupId>
         <artifactId>superagent-cost</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.superagent</groupId>
+        <artifactId>superagent-gateway</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>

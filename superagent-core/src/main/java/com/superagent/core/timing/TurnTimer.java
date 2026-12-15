@@ -28,6 +28,8 @@ public final class TurnTimer {
     private long firstEvent = -1;
     private long firstOutput = -1;
     private long runEnd = -1;
+    private long resultAt = -1;
+    private long dispatch;
     private long toolsTotal;
     private final Deque<Object[]> open = new ArrayDeque<>(); // {tool name, started at}
     private final Map<String, long[]> tools = new LinkedHashMap<>(); // name -> {count, ms}
@@ -50,19 +52,27 @@ public final class TurnTimer {
             retry += now - attemptStart;
         }
         attemptStart = now;
-        firstEvent = firstOutput = runEnd = -1;
+        firstEvent = firstOutput = runEnd = resultAt = -1;
+        dispatch = 0;
         toolsTotal = 0;
         open.clear();
         tools.clear();
         attempts++;
+        Dispatch.watch(this);
+    }
+
+    /** The attempt's CLI start reached its machine and was answered in {@code ms} (see {@link Dispatch}). */
+    synchronized void dispatched(long ms) {
+        dispatch += Math.max(0, ms);
     }
 
     /** The run of the CLI is over (whether it worked or not). */
     public synchronized void attemptEnded() {
+        Dispatch.unwatch(this);
         long now = clock.getAsLong();
-        runEnd = now;
+        runEnd = resultAt >= 0 ? resultAt : now;
         while (!open.isEmpty()) {
-            closeTool(now); // a tool that never reported back ran until the end
+            closeTool(runEnd); // a tool that never reported back ran until the terminal result
         }
     }
 
@@ -84,6 +94,7 @@ public final class TurnTimer {
         if (output && firstOutput < 0) {
             firstOutput = now;
         }
+        if (type == AgentEventType.RESULT) resultAt = now;
         if (type == AgentEventType.TOOL_RESULT && !open.isEmpty()) {
             closeTool(now);
         }
@@ -121,7 +132,9 @@ public final class TurnTimer {
                     end - start, 0, 0, 0, 0, 0, 0, 0, List.of());
         }
         long ran = runEnd < 0 ? end : runEnd;
-        long startup = (firstEvent < 0 ? ran : firstEvent) - attemptStart;
+        long toFirst = (firstEvent < 0 ? ran : firstEvent) - attemptStart;
+        long dispatched = Math.min(dispatch, Math.max(0, toFirst));
+        long startup = toFirst - dispatched;
         long model = firstEvent < 0 ? 0 : (firstOutput < 0 ? ran : firstOutput) - firstEvent;
         long output = firstOutput < 0 ? 0 : Math.max(0, ran - firstOutput - toolsTotal);
         List<TurnTiming.ToolTime> perTool = tools.entrySet().stream()
@@ -129,6 +142,6 @@ public final class TurnTimer {
                 .sorted((a, b) -> Long.compare(b.ms(), a.ms())).toList();
         return new TurnTiming(sessionId, messageId, label, Instant.ofEpochMilli(start), Instant.ofEpochMilli(end),
                 prepEnd - start, startup, model, Math.min(toolsTotal, Math.max(0, ran - (firstOutput < 0 ? ran : firstOutput))),
-                output, retry, Math.max(0, end - ran), attempts, perTool);
+                output, retry, Math.max(0, end - ran), attempts, perTool, dispatched);
     }
 }

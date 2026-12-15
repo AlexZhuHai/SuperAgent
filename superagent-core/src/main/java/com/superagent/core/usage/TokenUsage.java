@@ -14,13 +14,26 @@ package com.superagent.core.usage;
  * @param contextTokens the largest context a single request of the run read (input + cache read + cache write), 0 when
  *                      the CLI doesn't say; a turn that calls tools re-reads its whole context each time, so summing
  *                      the requests would overstate it many times over
+ * @param requests      how many API requests the run made on this model, 0 when the CLI doesn't say
+ * @param credits       the CLI's own credits the run spent, for a CLI that bills in credits rather than tokens (Qoder
+ *                      CN, whose tokens read 0); null otherwise
  */
 public record TokenUsage(String model, long input, long cacheRead, long cacheWrite, long cacheWrite1h, long output,
-                         long reasoning, Double cliCostUsd, long contextTokens) {
+                         long reasoning, Double cliCostUsd, long contextTokens, int requests, Double credits) {
+
+    public TokenUsage(String model, long input, long cacheRead, long cacheWrite, long cacheWrite1h, long output,
+                      long reasoning, Double cliCostUsd, long contextTokens, int requests) {
+        this(model, input, cacheRead, cacheWrite, cacheWrite1h, output, reasoning, cliCostUsd, contextTokens, requests, null);
+    }
+
+    public TokenUsage(String model, long input, long cacheRead, long cacheWrite, long cacheWrite1h, long output,
+                      long reasoning, Double cliCostUsd, long contextTokens) {
+        this(model, input, cacheRead, cacheWrite, cacheWrite1h, output, reasoning, cliCostUsd, contextTokens, 0);
+    }
 
     public TokenUsage(String model, long input, long cacheRead, long cacheWrite, long cacheWrite1h, long output,
                       long reasoning, Double cliCostUsd) {
-        this(model, input, cacheRead, cacheWrite, cacheWrite1h, output, reasoning, cliCostUsd, 0);
+        this(model, input, cacheRead, cacheWrite, cacheWrite1h, output, reasoning, cliCostUsd, 0, 0);
     }
 
     public long total() {
@@ -29,6 +42,6 @@ public record TokenUsage(String model, long input, long cacheRead, long cacheWri
 
     /** Not a bean getter on purpose: it mustn't travel in the JSON. */
     public boolean nothingUsed() {
-        return total() == 0;
+        return total() == 0 && (credits == null || credits <= 0);
     }
 }

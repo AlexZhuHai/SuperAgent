@@ -11,17 +11,14 @@ import com.superagent.core.file.FileFolderStore;
 import com.superagent.core.file.WorkFile;
 import com.superagent.core.file.WorkFileKind;
 import com.superagent.core.file.WorkFileStore;
-import com.superagent.core.notice.NoticeEvents;
 import com.superagent.core.task.Task;
 import com.superagent.core.task.TaskAgentStore;
 import com.superagent.core.task.TaskStore;
 import com.superagent.core.tenant.TenantPaths;
-import com.superagent.core.user.User;
 import com.superagent.core.user.UserStore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.context.event.EventListener;
 import org.springframework.core.io.AbstractResource;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
@@ -62,7 +59,7 @@ import java.util.UUID;
  * Who may rename or delete it: the owner and the agent's owner.
  */
 @Service
-public class FileService {
+public class FileService implements com.superagent.core.file.FileContents {
 
     private static final Logger log = LoggerFactory.getLogger(FileService.class);
 
@@ -85,12 +82,19 @@ public class FileService {
                          String origin) {
     }
 
+    /** Who a run's files come from: its task, or the chat turn it answers. */
+    public Origin forRun(com.superagent.runtime.mcp.McpGrants.Grant grant, String owner) {
+        return grant.kind() == com.superagent.runtime.mcp.McpGrants.Kind.TASK ? forTask(owner, grant.taskId())
+                : new Origin(owner, grant.agentId(), null, grant.sessionId(), grant.messageId(), WorkFile.ORIGIN_CHAT);
+    }
+
     /** A file's content for serving: a re-openable {@link Resource}, so ranges (video seeking) work from any store. */
     public record Content(Resource resource, String name, String mimeType) {
     }
 
     /** A file attached to a message, as a run needs it. */
-    public record Attachment(String name, String mimeType, Path content) {
+    /** A file a message carries; {@code content}: a local copy, only of an image the model looks at (else null). */
+    public record Attachment(String id, String name, String mimeType, Path content) {
     }
 
     /** What a run gets from its message's attachments: images for the model to see, and a note for the prompt. */
@@ -99,8 +103,6 @@ public class FileService {
 
     public static final long UPLOAD_MAX_BYTES = 50L * 1024 * 1024;
     public static final int UPLOAD_MAX_FILES = 10;
-    /** Where attachments land in a run's workspace, for the agent to read with its own tools. */
-    public static final String UPLOADS_DIR = "uploads";
     private static final Set<String> MODEL_IMAGES = Set.of("image/png", "image/jpeg", "image/gif", "image/webp");
 
     private final FileFolderStore folders;
@@ -135,6 +137,23 @@ public class FileService {
 
     public WorkFile saveFrom(Origin origin, Path source, String name, String replaceId, List<String> tags) {
         return tagged(saveFrom(origin, source, name, replaceId), tags);
+    }
+
+    /** Saves what {@code in} carries (a run's file sent up by its Worker), up to the size limit. */
+    public WorkFile saveStream(Origin origin, String name, InputStream in, String replaceId, List<String> tags) {
+        return tagged(store(origin, cleanName(name), replaceId, target -> {
+            try (InputStream limited = in; java.io.OutputStream out = Files.newOutputStream(target)) {
+                byte[] buf = new byte[64 * 1024];
+                long total = 0;
+                for (int n; (n = limited.read(buf)) > 0; ) {
+                    total += n;
+                    if (total > maxBytes) {
+                        throw new IllegalArgumentException("文件超过 " + maxBytes / 1024 / 1024 + " MB 上限");
+                    }
+                    out.write(buf, 0, n);
+                }
+            }
+        }), tags);
     }
 
     public WorkFile saveFrom(Origin origin, Path source, String name, String replaceId) {
@@ -241,6 +260,16 @@ public class FileService {
 
     private WorkFile store(Origin origin, String name, String replaceId, Writer writer) {
         return store(origin, name, replaceId == null || replaceId.isBlank() ? null : replaceable(replaceId.strip(), origin), writer);
+    }
+
+    /** The most a file may be. */
+    long maxBytes() {
+        return maxBytes;
+    }
+
+    /** Where content waits on this server on its way into the store (the company's; it's gone once stored). */
+    Path staging() throws IOException {
+        return Files.createDirectories(TenantPaths.of(root).resolve(".staging"));
     }
 
     private WorkFile store(Origin origin, String name, WorkFile existing, Writer writer) {
@@ -391,43 +420,25 @@ public class FileService {
                 throw new IllegalArgumentException("链接随消息文字发送即可：" + f.location());
             }
             store.link(id, sessionId, messageId);
-            out.add(new Attachment(f.name(), f.mimeType(), localCopy(f)));
+            out.add(new Attachment(f.id(), f.name(), f.mimeType(), MODEL_IMAGES.contains(f.mimeType()) ? localCopy(f) : null));
         }
         return out;
     }
 
     /**
-     * Copies a message's attachments into {@code <workspace>/uploads/}: the agent reads them with its own tools,
-     * whatever the format. Images the model can see are also handed over as images.
+     * What a run is told of a message's attachments (v0.4 §3): their names and ids, not their content; the agent fetches
+     * what it needs itself (file_pull into its workspace, file_read for text). Images the model can see also go to it
+     * as images.
      */
-    public static Delivered deliver(List<Attachment> files, String workspaceDir) {
+    public static Delivered deliver(List<Attachment> files) {
         if (files.isEmpty()) {
             return new Delivered(List.of(), null);
         }
-        if (workspaceDir == null) {
-            throw new IllegalStateException("This conversation has no workspace to put the files in");
-        }
-        List<ImageAttachment> images = new ArrayList<>();
-        List<String> placed = new ArrayList<>();
-        Path dir = Path.of(workspaceDir).resolve(UPLOADS_DIR);
-        try {
-            if (Files.isSymbolicLink(dir)) {
-                throw new IllegalStateException("The workspace's uploads folder is a link");
-            }
-            Files.createDirectories(dir);
-            for (Attachment a : files) {
-                Path target = freeTarget(dir, a.name());
-                Files.copy(a.content(), target);
-                placed.add(UPLOADS_DIR + "/" + target.getFileName());
-                if (MODEL_IMAGES.contains(a.mimeType())) {
-                    images.add(new ImageAttachment(a.content().toString(), a.mimeType()));
-                }
-            }
-        } catch (IOException e) {
-            throw new UncheckedIOException("Cannot put the attachments into the workspace", e);
-        }
-        return new Delivered(images, "（用户随这条消息附带了文件，已放在你的工作目录：" + String.join("、", placed)
-                + "。需要时用你的工具读取。）");
+        List<ImageAttachment> images = files.stream().filter(a -> a.content() != null)
+                .map(a -> new ImageAttachment(a.content().toString(), a.mimeType())).toList();
+        return new Delivered(images, "（用户随这条消息附带了文件：" + String.join("、", files.stream()
+                .map(a -> a.name() + "（id: " + a.id() + "）").toList())
+                + "。文件内容不在这里：要处理时用 file_pull 按 id 取到工作区，文本文件也可以用 file_read 直接读。）");
     }
 
     private Origin uploadOrigin(String user, String agentId, String taskId) {
@@ -492,17 +503,6 @@ public class FileService {
             }
         }
         return HexFormat.of().formatHex(digest.digest());
-    }
-
-    private static Path freeTarget(Path dir, String name) {
-        Path target = dir.resolve(name);
-        int dot = name.lastIndexOf('.');
-        String base = dot > 0 ? name.substring(0, dot) : name;
-        String ext = dot > 0 ? name.substring(dot) : "";
-        for (int i = 2; Files.exists(target); i++) {
-            target = dir.resolve(base + " (" + i + ")" + ext);
-        }
-        return target;
     }
 
     private InputStream openContent(WorkFile f) throws IOException {
@@ -651,23 +651,6 @@ public class FileService {
         }
     }
 
-    /** Copies a file the user can see into a run's workspace ({@code uploads/}), for it to work on; returns the relative path. */
-    public String copyToWorkspace(String id, String user, Path workspace) {
-        WorkFile f = visible(id, user);
-        if (WorkFile.LINK.equals(f.storage())) {
-            throw new IllegalArgumentException("这是一个链接，没有文件内容：" + f.location());
-        }
-        try {
-            Path dir = workspace.resolve(UPLOADS_DIR);
-            Files.createDirectories(dir);
-            Path target = freeTarget(dir, f.name());
-            Files.copy(localCopy(f), target);
-            return UPLOADS_DIR + "/" + target.getFileName();
-        } catch (IOException e) {
-            throw new UncheckedIOException("Cannot copy file " + id, e);
-        }
-    }
-
     /** The start of a text file the user can see, a link's address, or null for what has no text to read. */
     public String readText(String id, String user, int maxChars) {
         WorkFile f = visible(id, user);
@@ -708,6 +691,20 @@ public class FileService {
         Resource resource = s.localPath(f.location()).<Resource>map(FileSystemResource::new)
                 .orElseGet(() -> new StoredResource(s, f));
         return new Content(resource, f.name(), f.mimeType());
+    }
+
+    @Override
+    public Read read(String id, String user, long maxBytes) {
+        Content c = content(id, user);
+        try (InputStream in = c.resource().getInputStream()) {
+            byte[] bytes = in.readNBytes((int) Math.min(Integer.MAX_VALUE - 8, maxBytes + 1));
+            if (bytes.length > maxBytes) {
+                throw new IllegalArgumentException("文件「" + c.name() + "」超过 " + maxBytes / 1024 / 1024 + " MB，这里处理不了");
+            }
+            return new Read(c.name(), c.mimeType(), bytes);
+        } catch (IOException e) {
+            throw new UncheckedIOException("Cannot read file " + id, e);
+        }
     }
 
     public WorkFileDto rename(String id, String user, String name) {

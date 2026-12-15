@@ -1,11 +1,11 @@
 package com.superagent.task.harness.general;
 
 import com.superagent.core.task.Task;
-import com.superagent.task.harness.HarnessHost.Produced;
-import com.superagent.task.harness.HarnessState;
-import com.superagent.task.harness.HarnessState.CheckRound;
-import com.superagent.task.harness.HarnessState.Criterion;
-import com.superagent.task.harness.HarnessState.Deliverable;
+import com.superagent.plugin.api.HarnessHost.Produced;
+import com.superagent.plugin.api.HarnessState;
+import com.superagent.plugin.api.HarnessState.CheckRound;
+import com.superagent.plugin.api.HarnessState.Criterion;
+import com.superagent.plugin.api.HarnessState.Deliverable;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -18,6 +18,8 @@ public final class GeneralPrompts {
 
     /** The line an agent starts with when it has to ask the user (the same marker the single-pass run used). */
     static final String CONFIRM = "NEEDS_CONFIRMATION";
+    /** The reply to a stop after the check's last round that sends the work round once more (never read as "deliver"). */
+    public static final String ANOTHER_ROUND = "按上面列出的问题再修改一轮，逐条解决后重新检查";
     static final String ADDED = "[补全]";
 
     private static final int FILE_CHARS = 6_000, ALL_FILES_CHARS = 40_000, REPLY_CHARS = 8_000;
@@ -50,7 +52,7 @@ public final class GeneralPrompts {
 
     static String execute(HarnessState s) {
         return "\n\n---\n清单定好了，现在按它完成任务：\n\n" + checklist(s)
-                + "\n产出的文件用 file_write（文本）或 file_save（工作区里生成的文件）交付，文件类型要和交付物一致。"
+                + "\n产出的文件用 file_write（文本）或 file_push（工作区里生成的文件）交付，文件类型要和交付物一致。"
                 + "\n做完在结尾写一段简短的交付总结（产出了什么、怎么做的、要注意什么）。平台会按清单独立检查，不用你自己宣布通过。";
     }
 
@@ -58,7 +60,8 @@ public final class GeneralPrompts {
     static String fix(HarnessState s, CheckRound failed) {
         StringBuilder sb = new StringBuilder("\n\n---\n平台检查（第 ").append(failed.round()).append(" 轮）没有通过，下面这些要改：\n");
         failed.issues().forEach(i -> sb.append("- ").append(i).append("\n"));
-        sb.append("\n改完重新交付（改已交付的文件时带 replace_id 覆盖，不要另存一份），结尾照样写交付总结。完整清单：\n\n")
+        sb.append("\n改完重新交付（改已交付的文件时带 replace_id 覆盖，不要另存一份；目录里的文件也一样，改名或换位置时删掉旧的，不留两份），"
+                        + "结尾照样写交付总结。完整清单：\n\n")
                 .append(checklist(s));
         return sb.toString();
     }
@@ -74,12 +77,13 @@ public final class GeneralPrompts {
             failed.issues().forEach(i -> sb.append("- ").append(i).append("\n"));
             sb.append("和用户的意见冲突时，以用户的意见为准。\n");
         }
-        return sb.append("\n按这些修改（改已交付的文件时带 replace_id 覆盖），改完重新交付，结尾写交付总结。平台会再按清单检查：\n\n")
+        return sb.append("\n按这些修改（改已交付的文件时带 replace_id 覆盖；目录里的文件改名或换位置时删掉旧的，不留两份），"
+                        + "改完重新交付，结尾写交付总结。平台会再按清单检查：\n\n")
                 .append(checklist(s)).toString();
     }
 
     /** For an independent checker that sees only the checklist and what was handed over, never how it came about. */
-    static String check(String title, HarnessState s, List<Produced> produced, String reply) {
+    public static String check(String title, HarnessState s, List<Produced> produced, String reply) {
         StringBuilder sb = new StringBuilder("""
                 你是独立检查员。下面是一个任务的验收清单和它实际交付的东西（你看不到它是怎么做出来的）。\
                 只根据下面给出的内容判断，不要调用工具，不要修改任何文件。逐条判断是否满足，给出依据（引用产出里的内容或指出缺了什么）。
@@ -143,7 +147,7 @@ public final class GeneralPrompts {
     }
 
     /** The checker's answer: each criterion judged (one it skipped counts as not met), its verdict, and what failed. */
-    static Review parseReview(String text, List<Criterion> criteria) {
+    public static Review parseReview(String text, List<Criterion> criteria) {
         List<Criterion> judged = new ArrayList<>(criteria.stream().map(c -> c.judged(false, "检查没有给出结论")).toList());
         boolean[] seen = new boolean[criteria.size()];
         String verdict = null;
@@ -175,7 +179,7 @@ public final class GeneralPrompts {
         return new Review(judged, verdict == null ? "FAIL" : verdict, passed, issues);
     }
 
-    record Review(List<Criterion> criteria, String verdict, boolean passed, List<String> issues) {
+    public record Review(List<Criterion> criteria, String verdict, boolean passed, List<String> issues) {
     }
 
     /** Whether the agent stopped to ask the user (a line starting with the marker). */
@@ -211,14 +215,14 @@ public final class GeneralPrompts {
     }
 
     /** What the user is asked when the rounds ran out. */
-    static String stuck(HarnessState s, List<String> issues) {
+    public static String stuck(HarnessState s, List<String> issues) {
         StringBuilder sb = new StringBuilder("检查了 ").append(s.round).append(" 轮还有问题没解决：\n");
         issues.forEach(i -> sb.append("- ").append(i).append("\n"));
         return sb.append("\n可以回复修改意见再改一轮，或者照现在的样子交付。\n\n👉 下一步：回复「确认交付」或「停止任务」").toString();
     }
 
     /** The delivered result: the agent's summary, the files, and how it was checked. */
-    static String output(Task task, HarnessState s, List<Produced> produced) {
+    public static String output(Task task, HarnessState s, List<Produced> produced) {
         StringBuilder sb = new StringBuilder("## ").append(task.title()).append("\n\n")
                 .append(s.reply == null || s.reply.isBlank() ? "已完成" : s.reply.strip()).append("\n");
         if (!produced.isEmpty()) {
@@ -254,7 +258,7 @@ public final class GeneralPrompts {
         return sb.toString();
     }
 
-    static String firstLine(String text) {
+    public static String firstLine(String text) {
         if (text == null || text.isBlank()) {
             return "";
         }

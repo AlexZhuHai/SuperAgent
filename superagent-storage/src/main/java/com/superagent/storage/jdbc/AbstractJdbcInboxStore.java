@@ -42,14 +42,18 @@ abstract class AbstractJdbcInboxStore implements InboxEventStore, InboxTodoStore
 
     protected static final String EVENT_COLUMNS = "(company_id, id, owner, source, external_id, chat_id, chat_name, chat_type, "
             + "thread_id, sender_id, sender_name, text, mentions_me, raw, priority, triage_reason, processed, handling, "
-            + "occurred_at, received_at, updated_at)";
-    protected static final String EVENT_VALUES = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+            + "occurred_at, received_at, updated_at, msg_kind, event_id, sender_type, mentions, reply_to, revised_at, "
+            + "recalled_at, project_id)";
+    protected static final String EVENT_VALUES = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+            + "?, ?, ?, ?, ?, ?, ?, ?)";
 
     protected Object[] eventParams(InboxEvent e) {
         return new Object[]{TenantSchema.company(), e.id(), e.owner(), e.source(), e.externalId(), nn(e.chatId()), nn(e.chatName()),
                 nn(e.chatType()), nn(e.threadId()), nn(e.senderId()), nn(e.senderName()), nn(e.text()),
                 e.mentionsMe() ? 1 : 0, nn(e.raw()), e.priority().name(), nn(e.triageReason()), e.processed() ? 1 : 0,
-                nn(e.handling()), utc(e.occurredAt()), utc(e.receivedAt()), utc(e.updatedAt())};
+                nn(e.handling()), utc(e.occurredAt()), utc(e.receivedAt()), utc(e.updatedAt()),
+                nn(e.msgKind()), nn(e.eventId()), nn(e.senderType()), nn(e.mentions()), nn(e.replyTo()),
+                utc(e.revisedAt()), utc(e.recalledAt()), nn(e.projectId())};
     }
 
     private final RowMapper<InboxEvent> eventMapper = (rs, n) -> new InboxEvent(
@@ -59,7 +63,12 @@ abstract class AbstractJdbcInboxStore implements InboxEventStore, InboxTodoStore
             emptyToNull(rs.getString("sender_id")), emptyToNull(rs.getString("sender_name")),
             nn(rs.getString("text")), rs.getInt("mentions_me") != 0, emptyToNull(rs.getString("raw")),
             EventPriority.valueOf(rs.getString("priority")), emptyToNull(rs.getString("triage_reason")),
-            rs.getInt("processed") != 0, emptyToNull(rs.getString("handling")), instant(rs, "occurred_at"), instant(rs, "received_at"), instant(rs, "updated_at"));
+            rs.getInt("processed") != 0, emptyToNull(rs.getString("handling")), instant(rs, "occurred_at"),
+            instant(rs, "received_at"), instant(rs, "updated_at"),
+            emptyToNull(rs.getString("msg_kind")), emptyToNull(rs.getString("event_id")),
+            emptyToNull(rs.getString("sender_type")), emptyToNull(rs.getString("mentions")),
+            emptyToNull(rs.getString("reply_to")), instant(rs, "revised_at"), instant(rs, "recalled_at"),
+            emptyToNull(rs.getString("project_id")));
 
     @Override
     public List<InboxEvent> pending(String owner, EventPriority priority, int limit) {
@@ -75,9 +84,48 @@ abstract class AbstractJdbcInboxStore implements InboxEventStore, InboxTodoStore
     }
 
     @Override
+    public List<InboxEvent> deliverable(String owner, Instant after, String afterId, int limit) {
+        return jdbc.query("SELECT * FROM inbox_event" + readFinal()
+                        + " WHERE company_id = ? AND owner = ? AND project_id IS NULL"
+                        + " AND (received_at > ? OR (received_at = ? AND id > ?))"
+                        + " ORDER BY received_at, id LIMIT ?",
+                eventMapper, TenantSchema.company(), owner, utc(after), utc(after),
+                afterId == null ? "" : afterId, limit);
+    }
+
+    @Override
+    public List<InboxEvent> deliverableProject(String projectId, Instant after, String afterId, int limit) {
+        return jdbc.query("SELECT * FROM inbox_event" + readFinal()
+                        + " WHERE company_id = ? AND project_id = ?"
+                        + " AND (received_at > ? OR (received_at = ? AND id > ?))"
+                        + " ORDER BY received_at, id LIMIT ?",
+                eventMapper, TenantSchema.company(), projectId, utc(after), utc(after),
+                afterId == null ? "" : afterId, limit);
+    }
+
+    @Override
+    public List<InboxEvent> export(Instant from, Instant to, String owner, int limit) {
+        String base = "SELECT * FROM inbox_event" + readFinal()
+                + " WHERE company_id = ? AND received_at >= ? AND received_at < ?";
+        if (owner == null || owner.isBlank()) {
+            return jdbc.query(base + " ORDER BY received_at LIMIT ?", eventMapper,
+                    TenantSchema.company(), utc(from), utc(to), limit);
+        }
+        return jdbc.query(base + " AND owner = ? ORDER BY received_at LIMIT ?", eventMapper,
+                TenantSchema.company(), utc(from), utc(to), owner, limit);
+    }
+
+    @Override
     public Optional<InboxEvent> findEvent(String id) {
         return jdbc.query("SELECT * FROM inbox_event" + readFinal() + " WHERE company_id = ? AND id = ?", eventMapper,
                 TenantSchema.company(), id).stream().findFirst();
+    }
+
+    @Override
+    public List<InboxEvent> findByExternal(String source, String externalId) {
+        return jdbc.query("SELECT * FROM inbox_event" + readFinal()
+                        + " WHERE company_id = ? AND source = ? AND external_id = ?",
+                eventMapper, TenantSchema.company(), source, externalId);
     }
 
     protected boolean eventExists(String id) {
@@ -89,19 +137,21 @@ abstract class AbstractJdbcInboxStore implements InboxEventStore, InboxTodoStore
     // --- to-dos ---
 
     protected static final String TODO_COLUMNS = "(company_id, id, owner, title, detail, requester, due, event_ids, source, status, "
-            + "task_id, created_at, updated_at)";
-    protected static final String TODO_VALUES = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+            + "task_id, created_at, updated_at, requirement)";
+    protected static final String TODO_VALUES = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
     protected Object[] todoParams(InboxTodo t) {
         return new Object[]{TenantSchema.company(), t.id(), t.owner(), nn(t.title()), nn(t.detail()), nn(t.requester()), nn(t.due()),
-                nn(t.eventIds()), nn(t.source()), t.status().name(), nn(t.taskId()), utc(t.createdAt()), utc(t.updatedAt())};
+                nn(t.eventIds()), nn(t.source()), t.status().name(), nn(t.taskId()), utc(t.createdAt()), utc(t.updatedAt()),
+                t.requirement()};
     }
 
     private final RowMapper<InboxTodo> todoMapper = (rs, n) -> new InboxTodo(
             rs.getString("id"), rs.getString("owner"), nn(rs.getString("title")), emptyToNull(rs.getString("detail")),
             emptyToNull(rs.getString("requester")), emptyToNull(rs.getString("due")), emptyToNull(rs.getString("event_ids")),
             emptyToNull(rs.getString("source")), InboxTodo.TodoStatus.valueOf(rs.getString("status")),
-            emptyToNull(rs.getString("task_id")), instant(rs, "created_at"), instant(rs, "updated_at"));
+            emptyToNull(rs.getString("task_id")), instant(rs, "created_at"), instant(rs, "updated_at"),
+            emptyToNull(rs.getString("requirement")));
 
     @Override
     public Optional<InboxTodo> find(String id) {

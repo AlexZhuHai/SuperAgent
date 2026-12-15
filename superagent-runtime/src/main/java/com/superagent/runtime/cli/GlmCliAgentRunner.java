@@ -20,24 +20,25 @@ import java.time.Instant;
 @Component
 public class GlmCliAgentRunner extends ClaudeCliAgentRunner {
 
-    private final java.nio.file.Path configDir;
-
     public GlmCliAgentRunner(@Value("${superagent.agent.claude.command:claude}") String command,
-                             @Value("${superagent.agent.claude.timeout-seconds:600}") long timeoutSeconds,
-                             @Value("${superagent.agent.glm.config-dir:./data/runtime/glm}") String configDir) {
+                             @Value("${superagent.agent.claude.timeout-seconds:600}") long timeoutSeconds) {
         super(command, timeoutSeconds);
-        this.configDir = java.nio.file.Path.of(configDir).toAbsolutePath().normalize();
     }
 
     @Override
-    protected void applyEnvironment(java.lang.ProcessBuilder pb, AgentRunRequest request) {
-        super.applyEnvironment(pb, request);
-        try {
-            java.nio.file.Files.createDirectories(configDir);
-        } catch (java.io.IOException e) {
-            throw new java.io.UncheckedIOException(e);
-        }
-        pb.environment().put("CLAUDE_CONFIG_DIR", configDir.toString());
+    protected void applyEnvironment(java.util.Map<String, String> env, AgentRunRequest request) {
+        super.applyEnvironment(env, request);
+        // Another company: its own, like Claude's. The operator's: a directory of its own too, never Claude's own
+        // ~/.claude (so not "left out" as Claude's is). Either is a placeholder the machine that runs it fills in.
+        boolean own = com.superagent.core.tenant.TenantContext.current().isPresent() && !CliHomes.runsAsOperator();
+        env.put("CLAUDE_CONFIG_DIR", own ? com.superagent.core.process.Placeholders.cliConfig("glm")
+                : com.superagent.core.process.Placeholders.cliHome("glm"));
+    }
+
+    /** Claude Code on Zhipu's endpoint: it needs the company's GLM key, never a Claude login. */
+    @Override
+    public boolean runsOnOwnSignIn() {
+        return false;
     }
 
     @Override

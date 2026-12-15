@@ -3,6 +3,7 @@ package com.superagent.platform.tenant;
 import com.superagent.core.tenant.Company;
 import com.superagent.core.tenant.CompanyStore;
 import com.superagent.core.tenant.TenantContext;
+import com.superagent.core.usage.UsageContext;
 import com.superagent.core.usage.UsageRecord;
 import com.superagent.core.usage.UsageStore;
 import org.junit.jupiter.api.Test;
@@ -57,8 +58,46 @@ class QuotaServiceTest {
         });
     }
 
+    @Test
+    void gatewayShadowRowsDoNotConsumeMonthlyQuota() {
+        Map<String, Company> rows = new ConcurrentHashMap<>();
+        rows.put("acme", new Company("acme", "Acme", true, null, null, null, 1000L, null, null));
+        CompanyStore companies = new CompanyStore() {
+            @Override public List<Company> list() { return List.copyOf(rows.values()); }
+            @Override public Optional<Company> find(String id) { return Optional.ofNullable(rows.get(id)); }
+            @Override public Company save(Company c) { rows.put(c.id(), c); return c; }
+        };
+        List<UsageRecord> used = new ArrayList<>();
+        UsageStore usage = new UsageStore() {
+            @Override public void save(UsageRecord r) { used.add(r); }
+            @Override public UsageRecord latestChatTurn(String sessionId) { return null; }
+            @Override public List<UsageRecord> forTask(String taskId) { return List.of(); }
+            @Override public List<UsageRecord> between(String user, Instant from, Instant to) {
+                return used.stream().filter(r -> !r.at().isBefore(from) && r.at().isBefore(to)).toList();
+            }
+        };
+        String runId = "run-1";
+        used.add(new UsageRecord("cli", Instant.now(), "ada", UsageContext.SOURCE_CHAT, null, null, null,
+                "deepseek", "m", 600, 0, 0, 0, 0, 0, 0, null, null, null, null, null, 0, 0, 0, null, runId));
+        used.add(new UsageRecord("gw", Instant.now(), "ada", UsageContext.SOURCE_GATEWAY, null, null, null,
+                "deepseek", "m", 600, 0, 0, 0, 0, 0, 0, null, null, null, null, null, 0, 0, 0, null, runId));
+        QuotaService quotas = new QuotaService(companies, usage, 0, 0, 1000L);
+
+        TenantContext.run("acme", () -> {
+            assertThat(quotas.tokensThisMonth()).isEqualTo(600);
+            quotas.checkTokens(); // under the 1000 cap
+            used.add(new UsageRecord("cli2", Instant.now(), "ada", UsageContext.SOURCE_CHAT, null, null, null,
+                    "deepseek", "m", 400, 0, 0, 0, 0, 0, 0, null, null, null, null, null, 0, 0, 0, null, "run-2"));
+            // Cache may still hold 600 until TOKENS_FRESH elapses; force refresh by waiting is awkward —
+            // construct a fresh service to read the new total.
+            QuotaService fresh = new QuotaService(companies, usage, 0, 0, 1000L);
+            assertThat(fresh.tokensThisMonth()).isEqualTo(1000);
+            assertThatThrownBy(fresh::checkTokens).isInstanceOf(QuotaExceededException.class);
+        });
+    }
+
     private static UsageRecord record(Instant at, long input) {
-        return new UsageRecord("u" + at.toEpochMilli(), at, "ada", "chat", null, null, null, null, "claude", "m", input, 0, 0, 0,
+        return new UsageRecord("u" + at.toEpochMilli(), at, "ada", "chat", null, null, null, "claude", "m", input, 0, 0, 0,
                 0, 0, 0, null, null);
     }
 }

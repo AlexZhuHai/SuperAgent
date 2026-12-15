@@ -77,7 +77,15 @@ public class ChatController {
                                   Authentication auth) {
         chatService.requireAccess(id, auth.getName());
         return chatService.sendMessage(id, request.content(), request.images(), request.fileIds(),
-                auth == null ? null : auth.getName());
+                auth == null ? null : auth.getName(), request.model(), request.effort());
+    }
+
+    /** The sender is typing to this agent: its CLI starts now, so the message doesn't wait for it (see ChatService#prewarm). */
+    @PostMapping(ApiPaths.AGENTS + "/{id}/prewarm")
+    public ApiResponse<Boolean> prewarm(@PathVariable String id, @RequestBody(required = false) com.superagent.api.chat.PrewarmRequest request,
+                                        Authentication auth) {
+        com.superagent.api.chat.PrewarmRequest r = request == null ? new com.superagent.api.chat.PrewarmRequest(null, null) : request;
+        return ApiResponse.ok(chatService.prewarm(id, auth.getName(), r.model(), r.effort()));
     }
 
     @GetMapping(ApiPaths.SESSIONS + "/{id}/messages/{messageId}/images/{index}")
@@ -104,7 +112,7 @@ public class ChatController {
     @GetMapping(value = ApiPaths.SESSIONS + "/{id}/live/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter watchLive(@PathVariable String id, Authentication auth) {
         chatService.requireAccess(id, auth.getName());
-        return chatService.watchLive(id);
+        return chatService.watchLive(id, auth.getName());
     }
 
     @PostMapping(ApiPaths.SESSIONS + "/{id}/stop")

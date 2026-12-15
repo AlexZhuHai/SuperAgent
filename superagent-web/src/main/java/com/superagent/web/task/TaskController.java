@@ -10,6 +10,7 @@ import com.superagent.api.task.TaskDto;
 import com.superagent.api.task.TaskEventDto;
 import com.superagent.api.task.TaskPageDto;
 import com.superagent.api.task.TaskStatsDto;
+import com.superagent.api.task.TaskStateDto;
 import com.superagent.core.chat.AgentType;
 import com.superagent.core.provider.ProviderCatalog;
 import com.superagent.platform.provider.ProviderService;
@@ -67,7 +68,8 @@ public class TaskController {
 
     /**
      * The signed-in user's own tasks; {@code status}: all | active | a task status; {@code tag}, {@code agent} and
-     * {@code source} narrow it further. Subtasks are listed under their complex task, not here.
+     * {@code source} narrow it further. Subtasks are listed under their complex task, and automation tasks under their
+     * automation, not here.
      */
     @GetMapping(ApiPaths.TASKS)
     public ApiResponse<TaskPageDto> list(@RequestParam(defaultValue = "1") int page,
@@ -78,7 +80,9 @@ public class TaskController {
                                          @RequestParam(required = false) String source,
                                          @RequestParam(required = false) String project,
                                          Authentication auth) {
-        return ApiResponse.ok(taskService.page(auth.getName(), status, tag, agent, source, project, page, size));
+        // An automation's tasks show in its runs; the Work list leaves them out unless asked for (a project lists all of its own).
+        String from = (source == null || source.isBlank()) && (project == null || project.isBlank()) ? TaskService.NOT_AUTOMATION : source;
+        return ApiResponse.ok(taskService.page(auth.getName(), status, tag, agent, from, project, page, size));
     }
 
     /** What the user's tasks can be filtered by (tags, agents, sources), each with its count and cost. */
@@ -104,35 +108,71 @@ public class TaskController {
         return ApiResponse.ok(taskService.stats(auth.getName()));
     }
 
+    /** How these tasks stand (those the user can see), as every place that shows them reads it. */
+    @GetMapping(ApiPaths.TASKS + "/cards")
+    public ApiResponse<List<com.superagent.api.task.TaskCardDto>> cards(@RequestParam List<String> ids, Authentication auth) {
+        return ApiResponse.ok(taskService.cards(ids, auth.getName()));
+    }
+
     @GetMapping(ApiPaths.TASKS + "/{id}")
-    public ApiResponse<TaskDetailDto> detail(@PathVariable String id, Authentication auth) {
-        return ApiResponse.ok(taskService.detail(id, auth.getName()));
+    public ResponseEntity<ApiResponse<TaskDetailDto>> detail(@PathVariable String id, Authentication auth,
+                                                             @org.springframework.web.bind.annotation.RequestHeader(
+                                                                     value = HttpHeaders.IF_NONE_MATCH, required = false) String ifNoneMatch) {
+        TaskDetailDto detail = taskService.detail(id, auth.getName());
+        // Unchanged since the page last asked: 304, so a refresh costs no body.
+        String etag = "\"" + Integer.toHexString(java.util.Objects.hash(detail.task().id(), detail.task().updatedAt(),
+                detail.eventsTotal(), detail.messages().size(), detail.phases().size(),
+                detail.harness() == null ? 0 : detail.harness().steps().size())) + "\"";
+        if (etag.equals(ifNoneMatch)) {
+            return ResponseEntity.status(304).eTag(etag).build();
+        }
+        return ResponseEntity.ok().eTag(etag).body(ApiResponse.ok(detail));
     }
 
-    /** One changed file's diff in a coding task (the detail lists the files; each diff is fetched when opened). */
-    @GetMapping(ApiPaths.TASKS + "/{id}/diff")
-    public ApiResponse<String> diff(@PathVariable String id, @org.springframework.web.bind.annotation.RequestParam String path,
+    /** The flow's live record for polling: phases and harness view only, not the event stream. */
+    @GetMapping(ApiPaths.TASKS + "/{id}/state")
+    public ApiResponse<TaskStateDto> state(@PathVariable String id, Authentication auth) {
+        return ApiResponse.ok(taskService.state(id, auth.getName()));
+    }
+
+    /** A piece of a task's flow record fetched when the page opens it (a coding task's diff of one file: part=diff, arg=path). */
+    @GetMapping(ApiPaths.TASKS + "/{id}/parts/{part}")
+    public ApiResponse<String> part(@PathVariable String id, @PathVariable String part,
+                                    @org.springframework.web.bind.annotation.RequestParam(required = false) String arg,
                                     Authentication auth) {
-        return ApiResponse.ok(taskService.harnessDiff(id, auth.getName(), path));
+        return ApiResponse.ok(taskService.harnessPart(id, auth.getName(), part, arg));
     }
 
-    @GetMapping(ApiPaths.TASKS + "/{id}/subtitle")
-    public ApiResponse<com.superagent.api.task.SubtitleDto> subtitle(@PathVariable String id, Authentication auth) {
-        return ApiResponse.ok(taskService.subtitle(id, auth.getName()));
-    }
-
-    /** The owner fixes one disputed span of a subtitle task: {@code {"text": "…"}}. */
-    @PutMapping(ApiPaths.TASKS + "/{id}/subtitle/disputes/{spanId}")
-    public ApiResponse<com.superagent.api.task.SubtitleDto> fixSubtitle(@PathVariable String id, @PathVariable String spanId,
-                                                                    @RequestBody java.util.Map<String, String> body,
-                                                                    Authentication auth) {
-        return ApiResponse.ok(taskService.fixSubtitle(id, auth.getName(), spanId, body.get("text")));
-    }
-
+    /** Events after a mark (polling), or the page before one (loading earlier history). */
     @GetMapping(ApiPaths.TASKS + "/{id}/events")
     public ApiResponse<List<TaskEventDto>> events(@PathVariable String id,
-                                                  @RequestParam(defaultValue = "0") int offset, Authentication auth) {
-        return ApiResponse.ok(taskService.eventsFrom(id, auth.getName(), offset));
+                                                  @RequestParam(defaultValue = "0") String after,
+                                                  @RequestParam(required = false) String afterAt,
+                                                  @RequestParam(defaultValue = "0") long before,
+                                                  @RequestParam(defaultValue = "200") int limit,
+                                                  Authentication auth) {
+        List<TaskEventDto> events = before > 0
+                ? taskService.eventsBefore(id, auth.getName(), before, Math.min(limit, 500))
+                : taskService.eventsFrom(id, auth.getName(), parseInstant(afterAt), parseSeq(after),
+                Math.min(limit, 500));
+        return ApiResponse.ok(events);
+    }
+
+    /** A number the page may send imprecisely (a long beyond JavaScript's range) counts as "past everything". */
+    private static long parseSeq(String value) {
+        try {
+            return Long.parseLong(value == null ? "0" : value.strip());
+        } catch (NumberFormatException e) {
+            return Long.MAX_VALUE;
+        }
+    }
+
+    private static java.time.Instant parseInstant(String value) {
+        try {
+            return value == null || value.isBlank() ? null : java.time.Instant.parse(value.strip());
+        } catch (RuntimeException e) {
+            return null;
+        }
     }
 
     @GetMapping(ApiPaths.TASKS + "/{id}/model-choices")
@@ -154,7 +194,7 @@ public class TaskController {
     @PostMapping(ApiPaths.TASKS + "/{id}/messages")
     public ApiResponse<Void> sendMessage(@PathVariable String id, @RequestBody SendMessageRequest request,
                                          Authentication auth) {
-        taskService.sendMessage(id, auth.getName(), request.content(), request.images(), request.fileIds());
+        taskService.reply(id, auth.getName(), request.questionId(), request.content(), request.images(), request.fileIds());
         return ApiResponse.empty();
     }
 
@@ -166,9 +206,17 @@ public class TaskController {
     }
 
     @PostMapping(ApiPaths.TASKS + "/{id}/stop")
-    public ApiResponse<Void> stop(@PathVariable String id, Authentication auth) {
+    public ApiResponse<TaskDto> stop(@PathVariable String id, Authentication auth) {
         taskService.stop(id, auth.getName());
-        return ApiResponse.empty();
+        // A task waiting for confirmation is settled immediately. Return that new state instead of an empty body:
+        // consumers otherwise cannot distinguish a successful stop from a no-op/failed request.
+        return ApiResponse.ok(taskService.status(id, auth.getName()));
+    }
+
+    /** A failed or stopped task goes on from where it stopped, as the same task. */
+    @PostMapping(ApiPaths.TASKS + "/{id}/resume")
+    public ApiResponse<TaskDto> resume(@PathVariable String id, Authentication auth) {
+        return ApiResponse.ok(taskService.resume(id, auth.getName()));
     }
 
     /** "Don't wait, run it": a task waiting for others starts on the scheduler's next pass. */

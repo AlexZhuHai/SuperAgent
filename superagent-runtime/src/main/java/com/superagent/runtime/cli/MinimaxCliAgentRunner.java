@@ -5,14 +5,11 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.superagent.core.chat.AgentRunRequest;
 import com.superagent.core.chat.AgentType;
 import com.superagent.core.chat.RunCredential;
+import com.superagent.core.process.StagedFile;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -47,12 +44,8 @@ public class MinimaxCliAgentRunner extends JsonLineCliRunner {
     }
 
     @Override
-    protected List<String> buildCommand(AgentRunRequest request, String resumeId, List<Path> cleanup) throws IOException {
-        Path dataDir = dataDir(request);
-        Files.createDirectories(dataDir);
-        cleanup.add(dataDir.resolve("config.yaml"));
-        cleanup.add(dataDir.resolve("mcp.json"));
-        writeHome(dataDir, request);
+    protected List<String> buildCommand(AgentRunRequest request, String resumeId, List<StagedFile> staged) throws IOException {
+        stageHome(request, staged);
         List<String> cmd = new ArrayList<>(List.of(command(), "exec",
                 "--output-format", "stream-json",
                 "--permission", permission(request),
@@ -73,6 +66,14 @@ public class MinimaxCliAgentRunner extends JsonLineCliRunner {
     @Override
     protected String stdin(AgentRunRequest request, String resumeId) {
         return null; // prompt is an argv operand
+    }
+
+    /** Its config holds the key (one of the listed exceptions to keys only in the environment): private, removed with the run. */
+    @Override
+    protected void stageHome(AgentRunRequest request, List<StagedFile> staged) {
+        String dataDir = dataDir(request);
+        staged.add(StagedFile.text(dataDir + "/config.yaml", configYaml(request.credential().apiKey(), modelArg(request.model()))));
+        staged.add(StagedFile.text(dataDir + "/mcp.json", mcpJson(CodexCliAgentRunner.mcpServers(request))));
     }
 
     /** skip-permissions → full; writable allowlist → smart; otherwise off (ask needs a TUI). */
@@ -120,19 +121,13 @@ public class MinimaxCliAgentRunner extends JsonLineCliRunner {
                 + "minimaxModelSource: minimax_api_key\n";
     }
 
-    private void writeHome(Path dataDir, AgentRunRequest request) throws IOException {
-        writePrivate(dataDir.resolve("config.yaml"),
-                configYaml(request.credential().apiKey(), modelArg(request.model())));
-        writePrivate(dataDir.resolve("mcp.json"), mcpJson(CodexCliAgentRunner.mcpServers(request)));
+    static String dataDir(AgentRunRequest request) {
+        return sessionState(request, "mcode-home"); // its config holds the key: not in the workspace
     }
 
-    static Path dataDir(AgentRunRequest request) {
-        return Path.of(request.workspaceDir(), ".superagent", "mcode-home", request.sessionId());
-    }
-
-    static Map<String, String> environment(RunCredential credential, Path dataDir) {
+    static Map<String, String> environment(RunCredential credential, String dataDir) {
         Map<String, String> env = new HashMap<>();
-        env.put("MINIMAX_DATA_DIR", dataDir.toString());
+        env.put("MINIMAX_DATA_DIR", dataDir);
         if (credential != null) {
             env.put("MCODE_PROVIDER_API_KEY", credential.apiKey());
             if (credential.baseUrl() != null && !credential.baseUrl().isBlank()) {
@@ -152,17 +147,16 @@ public class MinimaxCliAgentRunner extends JsonLineCliRunner {
         return new McodeStreamParser();
     }
 
-    private static void writePrivate(Path file, String content) throws IOException {
-        Files.writeString(file, content, StandardCharsets.UTF_8);
-        try {
-            Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rw-------"));
-        } catch (UnsupportedOperationException ignored) {
-            // not a POSIX filesystem
-        }
-    }
-
     private static String yamlString(String value) {
         // Quote so keys/models with special chars stay literal.
         return "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setKeptSessions(@org.springframework.beans.factory.annotation.Value("${superagent.agent.minimax.keep.enabled:true}") boolean enabled,
+                         @org.springframework.beans.factory.annotation.Value("${superagent.agent.minimax.keep.idle-minutes:10}") long idleMinutes,
+                         @org.springframework.beans.factory.annotation.Value("${superagent.agent.minimax.keep.max:20}") int max,
+                         org.springframework.beans.factory.ObjectProvider<com.superagent.runtime.mcp.McpGrants> grants) {
+        keepOverAcp(enabled, new MiniMaxAcpProfile(this), grants.getIfAvailable(), idleMinutes, max);
     }
 }

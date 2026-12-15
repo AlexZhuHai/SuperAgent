@@ -57,5 +57,22 @@ public record TaskDto(
         /** The tasks it waits for before it starts (not done yet); empty once it may start. */
         java.util.List<TaskRefDto> waitingFor,
         /** Why it can't start on its own (a task it waits for failed or was stopped), or null. */
-        String blocked) {
+        String blocked,
+        /** The work type it runs by (a task of kind worktype), or null. */
+        String workType,
+        /** Its kind's name for people when a plugin brings the kind (「编码」), else null. */
+        String kindLabel,
+        /** Whether its kind splits the work into subtasks that run side by side (then it sums them up). */
+        boolean splits,
+        /** The requirement it is done for, as shown (#12), or null. */
+        String requirement,
+        /** The title of that requirement, filled on the task's detail only (not in lists), or null. */
+        String requirementTitle,
+        /** Where to open that requirement, "projectId|key" (projectId empty for the company pool), detail only, or null. */
+        String requirementLink,
+        /**
+         * Every requirement the task serves, in the order they were linked: prefix fields above take the first.
+         * Detail only (empty in lists), like {@code requirementTitle}.
+         */
+        java.util.List<RequirementRef> requirements) {
 }

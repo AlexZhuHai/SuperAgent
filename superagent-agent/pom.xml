@@ -21,6 +21,10 @@
       <groupId>com.superagent</groupId>
       <artifactId>superagent-skills</artifactId>
     </dependency>
+    <dependency>
+      <groupId>com.superagent</groupId>
+      <artifactId>superagent-worker-hub</artifactId>
+    </dependency>
 
     <dependency>
       <groupId>com.superagent</groupId>
@@ -30,6 +34,10 @@
     <dependency>
       <groupId>com.superagent</groupId>
       <artifactId>superagent-platform</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.superagent</groupId>
+      <artifactId>superagent-plugin-api</artifactId>
     </dependency>
     <!-- A chat turn streams to the browser as an SseEmitter (just Spring MVC, no servlet container). -->
     <dependency>

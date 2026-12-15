@@ -21,6 +21,26 @@ import static org.assertj.core.api.Assertions.assertThat;
 /** Verifies the persona is injected as {@code --append-system-prompt} before the {@code --} separator. */
 class ClaudeCliAgentRunnerTest {
 
+    @Test
+    void backgroundTextDisablesToolsAndSkillsAcrossRequestCopies() {
+        var request = new AgentRunRequest("s", null, "/tmp/ws", "summarize", "sonnet",
+                List.of("Bash"), true, "{\"mcpServers\":{}}", null).asTextOnly()
+                .withAgentSessionId(null).withEffort("low").withThinkingTokens(1000)
+                .withCredential(null).withAddDirs(List.of("/tmp/code"))
+                .onLocalAccount("personal-model").withRunKey("worker-run");
+        assertThat(request.textOnly()).isTrue();
+        assertThat(request.localAccount()).isTrue();
+        assertThat(request.runKey()).isEqualTo("worker-run");
+        assertThat(request.allowedTools()).isEmpty();
+        assertThat(request.mcpConfig()).isNull();
+        assertThat(request.addDirs()).isEmpty();
+        assertThat(request.skipPermissions()).isFalse();
+        assertThat(new ClaudeCliAgentRunner("claude", 30).buildCommand(request, null))
+                .containsSubsequence("--tools", "")
+                .contains("--disable-slash-commands", "--strict-mcp-config")
+                .doesNotContain("--dangerously-skip-permissions");
+    }
+
     private final ClaudeCliAgentRunner runner = new ClaudeCliAgentRunner("claude", 600);
 
     private static AgentRunRequest request(String systemPrompt) {
@@ -114,11 +134,26 @@ class ClaudeCliAgentRunnerTest {
         ProcessBuilder pb = new ProcessBuilder("claude");
         pb.environment().put("ANTHROPIC_API_KEY", "server-key");
         pb.environment().put("ANTHROPIC_BASE_URL", "https://server.example");
-        ClaudeCliAgentRunner.applyCredential(pb, new RunCredential("c1", "https://relay.example", "relay-token", true));
+        ClaudeCliAgentRunner.applyCredential(pb.environment(), new RunCredential("c1", "https://relay.example", "relay-token", true));
         assertThat(pb.environment()).containsEntry("ANTHROPIC_BASE_URL", "https://relay.example")
                 .containsEntry("ANTHROPIC_AUTH_TOKEN", "relay-token")
                 .doesNotContainKey("ANTHROPIC_API_KEY"); // a leftover key would win over the token
         assertThat(pb.command()).containsExactly("claude");
+    }
+
+    @Test
+    void managedRunPinsHelperModelsToTheGrantModel() {
+        ProcessBuilder pb = new ProcessBuilder("claude");
+        AgentRunRequest req = new AgentRunRequest("s1", null, "/tmp/ws", "do the thing", "claude-sonnet-4",
+                List.of(), false, null, null)
+                .withCredential(new RunCredential("c1", "https://gw.example/anthropic", "run-token", true));
+        ClaudeCliAgentRunner.applyCredential(pb.environment(), req.credential());
+        ClaudeCliAgentRunner.pinHelperModelsToRun(pb.environment(), req);
+        assertThat(pb.environment())
+                .containsEntry("ANTHROPIC_SMALL_FAST_MODEL", "claude-sonnet-4")
+                .containsEntry("ANTHROPIC_DEFAULT_HAIKU_MODEL", "claude-sonnet-4")
+                .containsEntry("ANTHROPIC_DEFAULT_SONNET_MODEL", "claude-sonnet-4")
+                .containsEntry("ANTHROPIC_DEFAULT_OPUS_MODEL", "claude-sonnet-4");
     }
 
     /** The CLI's settings files outrank its environment, so the entry's endpoint and key also go in as --settings. */
@@ -126,21 +161,17 @@ class ClaudeCliAgentRunnerTest {
     void aPoolCredentialOutranksTheMachinesSettingsWithTheKeyOutOfArgv() throws Exception {
         ClaudeCliAgentRunner runner = new ClaudeCliAgentRunner("claude", 600);
         AgentRunRequest req = request(null).withCredential(new RunCredential("c1", "https://api.anthropic.com", "sk-official", false));
-        java.nio.file.Path file = ClaudeCliAgentRunner.writeRunSettings(req);
-        try {
-            var env = new com.fasterxml.jackson.databind.ObjectMapper().readTree(file.toFile()).path("env");
-            assertThat(env.path("ANTHROPIC_BASE_URL").asText()).isEqualTo("https://api.anthropic.com");
-            assertThat(env.path("ANTHROPIC_API_KEY").asText()).isEqualTo("sk-official");
-            assertThat(env.path("ANTHROPIC_AUTH_TOKEN").asText()).isEmpty(); // or the machine's token would win
-            assertThat(java.nio.file.Files.getPosixFilePermissions(file)).containsExactlyInAnyOrder(
-                    java.nio.file.attribute.PosixFilePermission.OWNER_READ, java.nio.file.attribute.PosixFilePermission.OWNER_WRITE);
-            List<String> cmd = runner.buildCommand(req, null, file);
-            assertThat(cmd).containsSubsequence("--settings", file.toString());
-            assertThat(String.join(" ", cmd)).doesNotContain("sk-official");
-        } finally {
-            java.nio.file.Files.deleteIfExists(file);
-        }
-        assertThat(ClaudeCliAgentRunner.writeRunSettings(request(null))).isNull();
+        // A staged file of the run: private to it and removed with it (the launcher's contract), never in argv.
+        com.superagent.core.process.StagedFile file = ClaudeCliAgentRunner.runSettings(req);
+        var env = new com.fasterxml.jackson.databind.ObjectMapper().readTree(file.content()).path("env");
+        assertThat(env.path("ANTHROPIC_BASE_URL").asText()).isEqualTo("https://api.anthropic.com");
+        assertThat(env.path("ANTHROPIC_API_KEY").asText()).isEqualTo("sk-official");
+        assertThat(env.path("ANTHROPIC_AUTH_TOKEN").asText()).isEmpty(); // or the machine's token would win
+        assertThat(file.path()).startsWith(com.superagent.core.process.Placeholders.RUN);
+        List<String> cmd = runner.buildCommand(req, null, file.path());
+        assertThat(cmd).containsSubsequence("--settings", file.path());
+        assertThat(String.join(" ", cmd)).doesNotContain("sk-official");
+        assertThat(ClaudeCliAgentRunner.runSettings(request(null))).isNull();
     }
 
     @Test
@@ -148,7 +179,36 @@ class ClaudeCliAgentRunnerTest {
         ClaudeCliAgentRunner runner = new ClaudeCliAgentRunner("claude", 600);
         assertThat(runner.buildCommand(request(null), null)).contains("--strict-mcp-config");
         ProcessBuilder pb = new ProcessBuilder("claude");
-        runner.applyEnvironment(pb, request(null));
+        runner.applyEnvironment(pb.environment(), request(null));
         assertThat(pb.environment()).containsEntry("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+    }
+
+    @Test
+    void onlyTheAllowedBuiltInToolsAreLoaded() {
+        AgentRunRequest chat = new AgentRunRequest("s1", null, "/tmp/ws", "hi", "sonnet",
+                List.of("Read", "Glob", "Grep", "LS", "Bash(git:*)", "mcp__superagent__task_create"), false, null, null);
+        List<String> cmd = runner.buildCommand(chat, null);
+        assertThat(cmd.get(cmd.indexOf("--tools") + 1)).isEqualTo("Read,Glob,Grep,Bash");
+        AgentRunRequest mcpOnly = new AgentRunRequest("s1", null, "/tmp/ws", "hi", "sonnet",
+                List.of("mcp__superagent__task_create"), false, null, null);
+        List<String> none = runner.buildCommand(mcpOnly, null);
+        assertThat(none.get(none.indexOf("--tools") + 1)).isEmpty();   // no built-in tools at all
+        AgentRunRequest open = new AgentRunRequest("s1", null, "/tmp/ws", "hi", "sonnet", List.of(), true, null, null);
+        assertThat(runner.buildCommand(open, null)).doesNotContain("--tools");
+    }
+
+    @Test
+    void theConfiguredCodeDirectoriesAreWritableBesideTheWorkspace() {
+        AgentRunRequest chat = new AgentRunRequest("s1", null, "/tmp/ws", "fix it", "sonnet", List.of("Read", "Edit", "Bash"),
+                false, null, null).withAddDirs(List.of("/srv/repo-a", "/srv/repo-b"));
+        List<String> claude = runner.buildCommand(chat, null);
+        assertThat(claude).containsSubsequence("--add-dir", "/srv/repo-a", "--add-dir", "/srv/repo-b");
+        assertThat(claude.indexOf("--add-dir")).isLessThan(claude.indexOf("--"));
+        assertThat(chat.withEffort("high").withCredential(null).addDirs()).containsExactly("/srv/repo-a", "/srv/repo-b");
+        List<String> codex = new CodexCliAgentRunner("codex", 600).buildCommand(chat, null);
+        assertThat(codex).containsSubsequence("-s", "workspace-write", "--add-dir", "/srv/repo-a");
+        AgentRunRequest readOnly = new AgentRunRequest("s1", null, "/tmp/ws", "look", "gpt", List.of("Read"), false, null, null)
+                .withAddDirs(List.of("/srv/repo-a"));
+        assertThat(new CodexCliAgentRunner("codex", 600).buildCommand(readOnly, null)).doesNotContain("--add-dir");
     }
 }

@@ -38,6 +38,8 @@ async function initAuth() {
   isAdmin = showAdmin;
   document.getElementById("adminTopNav").hidden = !showAdmin;
   document.getElementById("addConnectorBtn").hidden = !showAdmin; // the list is for all; managing it is not
+  // Admins reach the audit log from Admin → Analytics; a member gets their own sign-ins in this menu instead.
+  document.getElementById("myAuditLink").hidden = showAdmin;
   return true;
 }
 
@@ -48,12 +50,7 @@ function renderAccount() {
   const shown = me.displayName || me.username || "";
   document.getElementById("currentUser").textContent = shown;
   paintAvatar(document.getElementById("userAvatar"), me.id, shown, me.avatarVersion);
-  const short = me.companyShortName || "";
-  const shortEl = document.getElementById("currentCompanyShort");
-  shortEl.textContent = short;
-  shortEl.hidden = !short;
   document.getElementById("ucName").textContent = shown;
-  document.getElementById("ucUsername").textContent = me.displayName && me.displayName !== me.username ? me.username : "";
   const teams = document.getElementById("ucTeams");
   teams.innerHTML = "";
   (me.teams || []).forEach(t => {
@@ -81,6 +78,28 @@ Object.assign(api, {
   changePassword: (current, next) => fetch("/api/v1/account/password", {
     method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ current, next }),
   }).then(r => r.json()),
+  listTokens: () => fetch("/api/v1/account/tokens").then(r => r.json()),
+  createToken: body => fetch("/api/v1/account/tokens", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  }).then(r => r.json()),
+  revokeToken: id => fetch("/api/v1/account/tokens/" + id, { method: "DELETE" }).then(r => r.json()),
+  listSessions: () => fetch("/api/v1/account/sessions").then(r => r.json()),
+  revokeSession: id => fetch("/api/v1/account/sessions/" + encodeURIComponent(id),
+    { method: "DELETE" }).then(r => r.json()),
+  revokeOtherSessions: () => fetch("/api/v1/account/sessions/revoke-others", { method: "POST" }).then(r => r.json()),
+  getMfa: () => fetch("/api/v1/account/mfa").then(r => r.json()),
+  startMfa: () => fetch("/api/v1/account/mfa/start", { method: "POST" }).then(r => r.json()),
+  confirmMfa: code => fetch("/api/v1/account/mfa/confirm", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code }),
+  }).then(r => r.json()),
+  disableMfa: code => fetch("/api/v1/account/mfa/disable", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code }),
+  }).then(r => r.json()),
+  inviteMember: body => fetch("/api/v1/users/invitations", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  }).then(r => r.json()),
+  listInvitations: () => fetch("/api/v1/users/invitations").then(r => r.json()),
+  revokeInvitation: id => fetch("/api/v1/users/invitations/" + id, { method: "DELETE" }).then(r => r.json()),
 });
 
 // ---- people: owners, creators and members are recorded as user ids; show them by name ----
@@ -128,11 +147,33 @@ const acel = {
   next: document.getElementById("acNext"),
   confirm: document.getElementById("acConfirm"),
   error: document.getElementById("acError"),
+  tokenList: document.getElementById("acTokenList"),
+  tokenCreate: document.getElementById("acTokenCreate"),
+  tokenError: document.getElementById("acTokenError"),
+  sessionList: document.getElementById("acSessionList"),
+  revokeOthers: document.getElementById("acRevokeOthers"),
+  mfaStatus: document.getElementById("acMfaStatus"),
+  mfaSetup: document.getElementById("acMfaSetup"),
+  mfaSecret: document.getElementById("acMfaSecret"),
+  mfaCopy: document.getElementById("acMfaCopy"),
+  mfaUri: document.getElementById("acMfaUri"),
+  mfaCode: document.getElementById("acMfaCode"),
+  mfaError: document.getElementById("acMfaError"),
+  mfaConfirm: document.getElementById("acMfaConfirm"),
+  mfaRecovery: document.getElementById("acMfaRecovery"),
+  mfaRecoveryList: document.getElementById("acMfaRecoveryList"),
+  mfaEnable: document.getElementById("acMfaEnable"),
+  mfaDisable: document.getElementById("acMfaDisable"),
+  mfaDisableRow: document.getElementById("acMfaDisableRow"),
+  mfaDisableCode: document.getElementById("acMfaDisableCode"),
+  mfaDisableConfirm: document.getElementById("acMfaDisableConfirm"),
 };
 
 /** {@code forced}: a password someone else set, to be replaced before anything else (no way to close it). */
-function openAccount(forced) {
+function openAccount(forced, tab) {
   const me = currentMe;
+  document.getElementById("acTabs").hidden = !!forced; // a forced password change comes first
+  showAccountTab(forced ? "account" : tab || "account");
   acel.modal.classList.toggle("is-forced", !!forced);
   document.getElementById("acForced").hidden = !forced;
   renderAccountAvatar();
@@ -141,8 +182,125 @@ function openAccount(forced) {
   acel.none.textContent = L("account.passwordNone");
   [acel.current, acel.next, acel.confirm].forEach(i => { i.value = ""; });
   acel.error.hidden = true;
+  acel.tokenError.hidden = true;
   acel.modal.hidden = false;
+  loadAccountTokens();
+  loadAccountSessions();
+  loadMfa();
 }
+
+async function loadAccountSessions() {
+  const res = await api.listSessions().catch(() => null);
+  const rows = (res && res.data) || [];
+  acel.revokeOthers.hidden = rows.filter(s => !s.current).length === 0;
+  acel.sessionList.replaceChildren(...rows.map(sessionRow));
+}
+
+function sessionRow(s) {
+  const row = document.createElement("div");
+  row.className = "token-row";
+  const what = document.createElement("span");
+  what.className = "token-row__what";
+  const last = s.lastSeen ? new Date(s.lastSeen).toLocaleString() : "—";
+  what.textContent = (s.device || "unknown") + " · " + (s.ip || "—") + " · "
+    + L("account.sessionLine", { login: new Date(s.loginAt).toLocaleString(), last });
+  row.appendChild(what);
+  if (s.current) {
+    const here = document.createElement("span");
+    here.className = "token-row__state";
+    here.textContent = L("account.sessionCurrent");
+    row.appendChild(here);
+  } else {
+    const out = document.createElement("button");
+    out.type = "button";
+    out.className = "link-btn link-btn--danger";
+    out.textContent = L("account.signOut");
+    out.addEventListener("click", async () => {
+      await api.revokeSession(s.id).catch(() => null);
+      await loadAccountSessions();
+    });
+    row.appendChild(out);
+  }
+  return row;
+}
+
+acel.revokeOthers.addEventListener("click", async () => {
+  await api.revokeOtherSessions().catch(() => null);
+  await loadAccountSessions();
+});
+
+async function loadAccountTokens() {
+  const res = await api.listTokens().catch(() => null);
+  acel.tokenList.replaceChildren(...(((res && res.data) || []).map(accountTokenRow)));
+}
+
+function accountTokenRow(t) {
+  const row = document.createElement("div");
+  row.className = "token-row";
+  const what = document.createElement("span");
+  what.className = "token-row__what";
+  what.textContent = L("account.tokenLine", {
+    scopes: (t.scopes || []).join(" · "),
+    created: new Date(t.createdAt).toLocaleDateString(),
+    expires: t.expiresAt ? new Date(t.expiresAt).toLocaleDateString() : L("account.tokenNever"),
+    last: t.lastUsedAt ? new Date(t.lastUsedAt).toLocaleString() : L("account.tokenUnused"),
+  });
+  row.appendChild(what);
+  if (t.revokedAt) {
+    const state = document.createElement("span");
+    state.className = "token-row__state";
+    state.textContent = L("account.tokenRevoked");
+    row.appendChild(state);
+  } else {
+    const revoke = document.createElement("button");
+    revoke.type = "button";
+    revoke.className = "link-btn link-btn--danger";
+    revoke.textContent = L("account.revoke");
+    revoke.addEventListener("click", async () => {
+      await api.revokeToken(t.id).catch(() => null);
+      await loadAccountTokens();
+    });
+    row.appendChild(revoke);
+  }
+  return row;
+}
+
+/** The secret exists only here: shown once, with a copy button, until the next reload. */
+function showTokenSecret(secret) {
+  const row = document.createElement("div");
+  row.className = "token-row token-row--secret";
+  const input = document.createElement("input");
+  input.type = "text";
+  input.readOnly = true;
+  input.value = secret;
+  input.className = "token-row__secret";
+  const copy = document.createElement("button");
+  copy.type = "button";
+  copy.className = "btn btn--sm";
+  copy.textContent = L("account.copy");
+  copy.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(secret);
+      copy.textContent = L("account.copied");
+    } catch (e) {
+      input.select();
+    }
+  });
+  row.append(input, copy);
+  acel.tokenList.prepend(row);
+}
+
+acel.tokenCreate.addEventListener("click", async () => {
+  acel.tokenError.hidden = true;
+  const res = await api.createToken({ scopes: ["mcp"], expiresInDays: 90 }).catch(() => null);
+  if (!res || !res.data) {
+    acel.tokenError.textContent = L("account.tokenFailed");
+    acel.tokenError.hidden = false;
+    return;
+  }
+  await loadAccountTokens();
+  showTokenSecret(res.data.token);
+});
 
 function renderAccountAvatar() {
   const me = currentMe;
@@ -176,6 +334,22 @@ function squareAvatar(file) {
     img.src = url;
   });
 }
+
+function showAccountTab(tab) {
+  document.querySelectorAll("#acTabs .account-tab").forEach(b => b.classList.toggle("is-active", b.dataset.acTab === tab));
+  document.querySelectorAll("#accountModal [data-ac-panel]").forEach(p => { p.hidden = p.dataset.acPanel !== tab; });
+  if (tab === "proxy") renderProxyConfirmPanel(document.getElementById("acProxyBody"), "");
+}
+document.getElementById("acTabs").addEventListener("click", e => {
+  const b = e.target.closest(".account-tab");
+  if (b) showAccountTab(b.dataset.acTab);
+});
+
+// My usage and My computer sit in the avatar menu: following a link closes the menu like any other item.
+["myUsageLink", "myComputersLink"].forEach(id => document.getElementById(id).addEventListener("click", () => {
+  document.getElementById("userMenu").classList.remove("is-open");
+  document.activeElement.blur();
+}));
 
 document.getElementById("accountBtn").addEventListener("click", () => {
   document.getElementById("userMenu").classList.remove("is-open");
@@ -222,12 +396,11 @@ document.getElementById("logoutBtn").addEventListener("click", async () => {
 // --- users admin ---
 // Two tabs: everyone who can sign in, and the organisation (read-only — it's kept by an external directory and
 // recorded on the users). Adding someone is just a username + password, or a pre-registered phone number.
-const ROLE_LABEL = { ADMIN: "users.roleAdmin", USER: "users.roleUser" };
+const ROLE_LABEL = { ADMIN: "users.roleAdmin", USER: "users.roleUser", GUEST: "users.roleGuest" };
 const uel = {
   rows: document.getElementById("userRows"),
   empty: document.getElementById("usersEmpty"),
   search: document.getElementById("userSearch"),
-  tabs: document.getElementById("usersTabs"),
   addBtn: document.getElementById("addUserBtn"),
   modal: document.getElementById("userModal"),
   form: document.getElementById("userForm"),
@@ -237,48 +410,43 @@ const uel = {
   displayName: document.getElementById("ufDisplayName"),
   displayLabel: document.getElementById("ufDisplayLabel"),
   phone: document.getElementById("ufPhone"),
+  email: document.getElementById("ufEmail"),
   password: document.getElementById("ufPassword"),
   passwordLabel: document.getElementById("ufPasswordLabel"),
   role: document.getElementById("ufRole"),
   hint: document.getElementById("ufHint"),
   submit: document.getElementById("ufSubmit"),
-  orgTree: document.getElementById("orgTree"),
-  orgTitle: document.getElementById("orgTeamTitle"),
-  orgMembers: document.getElementById("orgMembers"),
-  orgEmpty: document.getElementById("orgEmpty"),
+  identitiesField: document.getElementById("ufIdentitiesField"),
+  identities: document.getElementById("ufIdentities"),
+  identityProvider: document.getElementById("ufIdentityProvider"),
+  identityExternalId: document.getElementById("ufIdentityExternalId"),
+  identityBind: document.getElementById("ufIdentityBind"),
 };
 let allUsers = [];
-let org = { members: [], teams: [] };
-let usersTab = "users";
-let orgTeam = null;          // the team picked in the organisation tab
+let userIdentities = [];
 let editingUser = null;      // null = adding
 let userKind = "local";      // what's being added: local (username + password) or phone
 
 Object.assign(api, {
-  orgOverview: () => fetch("/api/v1/admin/org").then(r => r.json()),
   handoverPreview: body => fetch("/api/v1/admin/handover/preview", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
   }).then(r => r.json()),
   handoverExecute: body => fetch("/api/v1/admin/handover", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
   }).then(r => r.json()),
+  listIdentities: userId => fetch("/api/v1/users/" + userId + "/identities").then(r => r.json()),
+  bindIdentity: (userId, body) => fetch("/api/v1/users/" + userId + "/identities", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+  }).then(r => r.json()),
+  unbindIdentity: (userId, provider) => fetch("/api/v1/users/" + userId + "/identities?provider="
+    + encodeURIComponent(provider), { method: "DELETE" }).then(r => r.json()),
 });
 
 async function loadUsers() {
-  const [usersRes, orgRes] = await Promise.all([api.listUsers().catch(() => null), api.orgOverview().catch(() => null)]);
+  const [usersRes] = await Promise.all([api.listUsers().catch(() => null), loadUserQuotas()]);
   allUsers = (usersRes && usersRes.data) || [];
-  org = (orgRes && orgRes.data) || { members: [], teams: [] };
   renderUsers();
-  renderOrg();
 }
-
-function showUsersTab(tab) {
-  usersTab = tab;
-  uel.tabs.querySelectorAll(".model-tab").forEach(b => b.classList.toggle("is-active", b.dataset.tab === tab));
-  document.querySelectorAll("[data-users-tab]").forEach(p => { p.hidden = p.dataset.usersTab !== tab; });
-  uel.addBtn.hidden = tab !== "users";
-}
-uel.tabs.querySelectorAll(".model-tab").forEach(b => b.addEventListener("click", () => showUsersTab(b.dataset.tab)));
 
 const userLabel = u => u.displayName || u.username;
 
@@ -290,6 +458,63 @@ function renderUsers() {
   uel.empty.textContent = L(allUsers.length ? "users.noMatch" : "users.empty");
 }
 uel.search.addEventListener("input", renderUsers);
+
+// ---- external identities (edit mode) ----
+
+function renderIdentities() {
+  if (!userIdentities.length) {
+    const empty = document.createElement("span");
+    empty.className = "identity-list__empty";
+    empty.textContent = L("users.identityEmpty");
+    uel.identities.replaceChildren(empty);
+    return;
+  }
+  uel.identities.replaceChildren(...userIdentities.map(i => {
+    const row = document.createElement("div");
+    row.className = "identity-list__row";
+    const id = document.createElement("span");
+    id.textContent = i.displayName ? i.displayName + " · " + i.externalId : i.externalId;
+    id.title = i.externalId;
+    const provider = document.createElement("span");
+    provider.className = "identity-list__provider";
+    provider.textContent = i.provider;
+    row.append(id, provider, linkBtn(L("users.identityUnbind"), () => unbindIdentity(i), "link-btn--danger"));
+    return row;
+  }));
+}
+
+async function loadIdentities(userId) {
+  const res = await api.listIdentities(userId).catch(() => null);
+  if (!editingUser || editingUser.id !== userId) return; // another user was opened meanwhile
+  userIdentities = (res && res.data) || [];
+  renderIdentities();
+}
+
+async function unbindIdentity(identity) {
+  if (!editingUser) return;
+  const res = await api.unbindIdentity(editingUser.id, identity.provider).catch(() => null);
+  if (!res || res.code !== "ok") {
+    showToast((res && res.message) || L("users.identityUnbindFailed"), true);
+    return;
+  }
+  await loadIdentities(editingUser.id);
+}
+
+uel.identityBind.addEventListener("click", async () => {
+  if (!editingUser) return;
+  const provider = uel.identityProvider.value.trim();
+  const externalId = uel.identityExternalId.value.trim();
+  if (!provider || !externalId) { showToast(L("users.identityRequired"), true); return; }
+  uel.identityBind.disabled = true;
+  try {
+    const res = await api.bindIdentity(editingUser.id, { provider, externalId }).catch(() => null);
+    if (!res || !res.data) { showToast((res && res.message) || L("users.identityBindFailed"), true); return; }
+    uel.identityExternalId.value = "";
+    await loadIdentities(editingUser.id);
+  } finally {
+    uel.identityBind.disabled = false;
+  }
+});
 
 function userRow(u) {
   const tr = document.createElement("tr");
@@ -304,16 +529,21 @@ function userRow(u) {
   const tdLogin = document.createElement("td");
   tdLogin.className = "kb-list__meta";
   tdLogin.textContent = L(builtIn ? "users.loginConfig" : u.source === "PHONE" ? "users.loginPhone" : "users.loginLocal");
+  if (u.lastLoginMethod === "phone" || u.lastLoginMethod === "password") {
+    const last = document.createElement("small");
+    last.style.display = "block";
+    last.textContent = L("users.lastLogin." + u.lastLoginMethod);
+    tdLogin.appendChild(last);
+  }
 
   const tdRole = document.createElement("td");
   tdRole.textContent = L((u.roles || []).includes("ADMIN") ? ROLE_LABEL.ADMIN : ROLE_LABEL.USER);
 
   const tdStatus = document.createElement("td");
   const st = document.createElement("span");
-  const pending = u.source === "PHONE"; // phone sign-in isn't open yet: registered, can't log in
-  st.className = "status" + (u.enabled && !pending ? " is-connected" : "");
+  st.className = "status" + (u.enabled ? " is-connected" : "");
   const dot = document.createElement("span"); dot.className = "status__dot";
-  st.append(dot, document.createTextNode(L(!u.enabled ? "users.disabled" : pending ? "users.preRegistered" : "users.enabled")));
+  st.append(dot, document.createTextNode(L(!u.enabled ? "users.disabled" : "users.enabled")));
   tdStatus.appendChild(st);
 
   const tdActions = document.createElement("td");
@@ -328,7 +558,7 @@ function userRow(u) {
   }
   tdActions.appendChild(cell);
 
-  tr.append(tdUser, tdLogin, tdRole, tdStatus, tdActions);
+  tr.append(tdUser, tdLogin, tdRole, tdStatus, quotaCell(u), tdActions);
   return tr;
 }
 
@@ -342,68 +572,17 @@ async function deleteUser(u) {
   await loadUsers();
 }
 
-// ---- organisation (read-only) ----
-
-function renderOrg() {
-  const empty = !org.teams.length && !org.members.some(m => m.manager);
-  uel.orgEmpty.hidden = !empty;
-  uel.orgTree.hidden = empty;
-  uel.orgTree.parentElement.querySelector(".org-members").hidden = empty;
-  if (empty) return;
-  if (orgTeam && !org.teams.includes(orgTeam)) orgTeam = null;
-  if (!orgTeam) orgTeam = org.teams[0] || "";
-  const item = (label, team, depth, count) => {
-    const b = document.createElement("button");
-    b.type = "button";
-    b.className = "org-tree__item" + (team === orgTeam ? " is-selected" : "");
-    b.style.paddingLeft = (10 + depth * 16) + "px";
-    const name = document.createElement("span");
-    name.textContent = label;
-    const n = document.createElement("span");
-    n.className = "org-tree__count";
-    n.textContent = count;
-    b.append(name, n);
-    b.addEventListener("click", () => { orgTeam = team; renderOrg(); });
-    return b;
-  };
-  const members = team => org.members.filter(m => m.teams.some(t => t === team || t.startsWith(team + "/")));
-  const rows = org.teams.map(t => item(t.slice(t.lastIndexOf("/") + 1), t, t.split("/").length - 1, members(t).length));
-  const loose = org.members.filter(m => !m.teams.length);
-  if (loose.length) rows.push(item(L("org.noTeam"), "", 0, loose.length));
-  uel.orgTree.replaceChildren(...rows);
-
-  const shown = orgTeam ? members(orgTeam) : loose;
-  uel.orgTitle.textContent = orgTeam || L("org.noTeam");
-  uel.orgMembers.replaceChildren(...shown.map(m => {
-    const u = allUsers.find(x => x.id === m.username) || { username: m.username }; // org entries carry user ids
-    const boss = m.manager && allUsers.find(x => x.id === m.manager);
-    const li = document.createElement("li");
-    const initial = document.createElement("span");
-    initial.className = "member-initial";
-    paintAvatar(initial, m.username, userLabel(u));
-    const name = document.createElement("span");
-    name.className = "org-members__name";
-    name.textContent = userLabel(u);
-    const meta = document.createElement("span");
-    meta.className = "org-members__meta";
-    const sub = m.teams.filter(t => t !== orgTeam && orgTeam && t.startsWith(orgTeam + "/"));
-    meta.textContent = [m.manager ? L("org.reportsTo", { name: boss ? userLabel(boss) : m.manager }) : null,
-      sub.length ? sub.join("、") : null].filter(Boolean).join(" · ");
-    li.append(initial, name, meta);
-    return li;
-  }));
-}
-
 // ---- add / edit ----
 
 function setUserKind(kind) {
   userKind = kind;
   uel.kind.querySelectorAll(".seg__btn").forEach(b => b.classList.toggle("is-active", b.dataset.kind === kind));
-  uel.form.querySelectorAll("[data-for]").forEach(f => { f.hidden = f.dataset.for !== kind; });
+  // Editing shows every field, the phone included: an admin may give a local user a number too.
+  uel.form.querySelectorAll("[data-for]").forEach(f => { f.hidden = !editingUser && f.dataset.for !== kind; });
   uel.displayLabel.textContent = L(kind === "phone" ? "users.fName" : "users.fDisplay");
   uel.displayName.placeholder = kind === "phone" ? "" : L("common.optional");
-  uel.hint.textContent = kind === "phone" ? L("users.phoneHint") : "";
-  uel.hint.hidden = kind !== "phone";
+  uel.hint.textContent = editingUser ? L("users.phoneEditHint") : kind === "phone" ? L("users.phoneHint") : "";
+  uel.hint.hidden = !editingUser && kind !== "phone";
 }
 uel.kind.querySelectorAll(".seg__btn").forEach(b => b.addEventListener("click", () => { if (!editingUser) setUserKind(b.dataset.kind); }));
 
@@ -416,11 +595,18 @@ function openUserModal(u) {
   uel.username.disabled = !!u;
   uel.displayName.value = u && u.displayName ? u.displayName : "";
   uel.phone.value = u && u.phone ? u.phone : "";
-  uel.phone.disabled = !!u;
+  uel.email.value = u && u.email ? u.email : "";
+  uel.phone.disabled = false; // an admin may correct or add the number here
   uel.password.value = "";
   uel.passwordLabel.textContent = L(u ? "users.fNewPassword" : "users.fPassword");
   uel.password.placeholder = u ? L("users.fNewPasswordPh") : "";
   uel.role.value = u && (u.roles || []).includes("ADMIN") ? "ADMIN" : "USER";
+  userIdentities = [];
+  uel.identitiesField.hidden = !u;
+  uel.identityProvider.value = u ? "wecom" : "";
+  uel.identityExternalId.value = "";
+  renderIdentities();
+  if (u) loadIdentities(u.id);
   uel.modal.hidden = false;
   (u ? uel.displayName : userKind === "phone" ? uel.displayName : uel.username).focus();
 }
@@ -432,19 +618,24 @@ uel.form.addEventListener("submit", async e => {
   e.preventDefault();
   let body;
   if (editingUser) {
-    body = { displayName: uel.displayName.value.trim(), roles: [uel.role.value] };
+    const phone = uel.phone.value.replace(/[\s\-()（）]/g, "");
+    if (phone && !/^\+?\d{6,15}$/.test(phone)) { showToast(L("users.phoneInvalid"), true); return; }
+    body = { displayName: uel.displayName.value.trim(), roles: [uel.role.value], phone,
+      email: uel.email.value.trim() };
     if (uel.password.value) body.password = uel.password.value;
   } else if (userKind === "phone") {
     const phone = uel.phone.value.replace(/[\s-]/g, "");
     const name = uel.displayName.value.trim();
     if (!/^\+?\d{6,15}$/.test(phone)) { showToast(L("users.phoneInvalid"), true); return; }
     if (!name) { showToast(L("users.nameRequired"), true); return; }
-    body = { username: phone, displayName: name, phone, source: "phone", roles: [uel.role.value] };
+    body = { username: phone, displayName: name, phone, email: uel.email.value.trim(), source: "phone",
+      roles: [uel.role.value] };
   } else {
     const username = uel.username.value.trim();
     if (!username) { showToast(L("users.usernameRequired"), true); return; }
     if (!uel.password.value) { showToast(L("users.passwordRequired"), true); return; }
-    body = { username, displayName: uel.displayName.value.trim(), password: uel.password.value, source: "local", roles: [uel.role.value] };
+    body = { username, displayName: uel.displayName.value.trim(), password: uel.password.value,
+      email: uel.email.value.trim(), source: "local", roles: [uel.role.value] };
   }
   uel.submit.disabled = true;
   try {
@@ -574,3 +765,176 @@ if (langSwitch) {
 }
 
 // Guard first, then load the app only when authenticated.
+
+// ---- invitations: a one-time link instead of a password the admin invents ----
+const ivel = {
+  btn: document.getElementById("inviteMemberBtn"),
+  modal: document.getElementById("inviteMemberModal"),
+  form: document.getElementById("inviteMemberForm"),
+  username: document.getElementById("ivUsername"),
+  displayName: document.getElementById("ivDisplayName"),
+  phone: document.getElementById("ivPhone"),
+  error: document.getElementById("ivError"),
+  list: document.getElementById("ivList"),
+  submit: document.getElementById("ivSubmit"),
+};
+
+function openInviteModal() {
+  ivel.error.hidden = true;
+  ivel.username.value = "";
+  ivel.displayName.value = "";
+  ivel.phone.value = "";
+  ivel.list.replaceChildren();
+  ivel.modal.hidden = false;
+  ivel.username.focus();
+  loadInvitations();
+}
+
+async function loadInvitations() {
+  const res = await api.listInvitations().catch(() => null);
+  const rows = (res && res.data) || [];
+  ivel.list.replaceChildren(...rows.map(invitationRow));
+}
+
+function invitationRow(inv) {
+  const row = document.createElement("div");
+  row.className = "token-row";
+  const what = document.createElement("span");
+  what.className = "token-row__what";
+  what.textContent = L("users.inviteListLine", {
+    who: inv.displayName || inv.username,
+    time: new Date(inv.expiresAt).toLocaleDateString(),
+  });
+  row.appendChild(what);
+  const revoke = document.createElement("button");
+  revoke.type = "button";
+  revoke.className = "link-btn link-btn--danger";
+  revoke.textContent = L("account.revoke");
+  revoke.addEventListener("click", async () => {
+    await api.revokeInvitation(inv.id).catch(() => null);
+    await loadInvitations();
+  });
+  row.appendChild(revoke);
+  return row;
+}
+
+ivel.btn.addEventListener("click", openInviteModal);
+ivel.form.addEventListener("submit", async e => {
+  e.preventDefault();
+  ivel.error.hidden = true;
+  ivel.submit.disabled = true;
+  try {
+    const res = await api.inviteMember({
+      username: ivel.username.value.trim(),
+      displayName: ivel.displayName.value.trim(),
+      phone: ivel.phone.value.trim(),
+    }).catch(() => null);
+    if (!res || !res.data) {
+      ivel.error.textContent = (res && res.message) || L("users.inviteFailed");
+      ivel.error.hidden = false;
+      return;
+    }
+    const link = location.origin + "/login#invite=" + encodeURIComponent(res.data.token);
+    const row = document.createElement("div");
+    row.className = "token-row token-row--secret";
+    const input = document.createElement("input");
+    input.type = "text";
+    input.readOnly = true;
+    input.className = "token-row__secret";
+    input.value = link;
+    const copy = document.createElement("button");
+    copy.type = "button";
+    copy.className = "btn btn--sm";
+    copy.textContent = L("account.copy");
+    copy.addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText(link); copy.textContent = L("account.copied"); } catch (err) { input.select(); }
+    });
+    row.append(input, copy);
+    ivel.list.prepend(row);
+    ivel.username.value = "";
+    ivel.displayName.value = "";
+    ivel.phone.value = "";
+    await loadInvitations();
+  } finally {
+    ivel.submit.disabled = false;
+  }
+});
+
+// ---- two-step verification (authenticator app) ----
+async function loadMfa() {
+  const res = await api.getMfa().catch(() => null);
+  const status = (res && res.data) || { enabled: false, pending: false };
+  acel.mfaStatus.textContent = L(status.enabled ? "account.mfaOn" : "account.mfaOff");
+  acel.mfaEnable.hidden = status.enabled;
+  acel.mfaDisable.hidden = !status.enabled;
+  acel.mfaSetup.hidden = true;
+  acel.mfaDisableRow.hidden = true;
+  acel.mfaError.hidden = true;
+}
+
+acel.mfaEnable.addEventListener("click", async () => {
+  acel.mfaError.hidden = true;
+  const res = await api.startMfa().catch(() => null);
+  if (!res || !res.data) {
+    acel.mfaError.textContent = L("account.mfaFailed");
+    acel.mfaError.hidden = false;
+    return;
+  }
+  acel.mfaSecret.value = res.data.secret || "";
+  acel.mfaUri.textContent = res.data.otpauthUri || "";
+  acel.mfaRecovery.hidden = true;
+  acel.mfaRecoveryList.replaceChildren();
+  acel.mfaSetup.hidden = false;
+  acel.mfaCode.value = "";
+  acel.mfaCode.focus();
+});
+
+acel.mfaCopy.addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(acel.mfaSecret.value);
+    acel.mfaCopy.textContent = L("account.copied");
+  } catch (e) {
+    acel.mfaSecret.select();
+  }
+});
+
+acel.mfaConfirm.addEventListener("click", async () => {
+  acel.mfaError.hidden = true;
+  const res = await api.confirmMfa(acel.mfaCode.value.trim()).catch(() => null);
+  if (!res || !res.data) {
+    acel.mfaError.textContent = L("account.mfaFailed");
+    acel.mfaError.hidden = false;
+    return;
+  }
+  acel.mfaRecoveryList.replaceChildren(...((res.data.recoveryCodes || []).map(code => {
+    const row = document.createElement("div");
+    row.className = "token-row";
+    const span = document.createElement("span");
+    span.className = "token-row__what";
+    span.textContent = code;
+    row.appendChild(span);
+    return row;
+  })));
+  acel.mfaRecovery.hidden = false;
+  acel.mfaStatus.textContent = L("account.mfaOn");
+  acel.mfaEnable.hidden = true;
+  acel.mfaDisable.hidden = false;
+});
+
+acel.mfaDisable.addEventListener("click", () => {
+  acel.mfaDisableRow.hidden = !acel.mfaDisableRow.hidden;
+  if (!acel.mfaDisableRow.hidden) {
+    acel.mfaDisableCode.value = "";
+    acel.mfaDisableCode.focus();
+  }
+});
+
+acel.mfaDisableConfirm.addEventListener("click", async () => {
+  const res = await api.disableMfa(acel.mfaDisableCode.value.trim()).catch(() => null);
+  if (!res || res.code !== "ok") {
+    acel.mfaError.textContent = L("account.mfaFailed");
+    acel.mfaError.hidden = false;
+    return;
+  }
+  await loadMfa();
+});

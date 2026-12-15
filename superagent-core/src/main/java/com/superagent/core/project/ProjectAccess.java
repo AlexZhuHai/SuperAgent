@@ -17,10 +17,11 @@ public interface ProjectAccess {
     /** Whether the user is a member of the project this agent is in. */
     boolean sharesProject(String agentId, String user);
 
-    /** The project the agent is in, if any. */
+    /** The project this agent is the lead of, if any (a project has one agent: its lead). */
     Optional<String> projectOfAgent(String agentId);
-    /** Puts the user's own agent into a project they are in (as the project page does); refused for an archived one. */
-    void placeAgent(String agentId, String user, String projectId);
+
+    /** Whether the agent is its project's lead; a project may hold other agents too (older data). */
+    boolean isLead(String agentId);
 
     /** Whether the agent is in an archived project (then it is read-only). */
     boolean archived(String agentId);
@@ -43,6 +44,9 @@ public interface ProjectAccess {
     /** Whether the user is an active member of the project. */
     boolean member(String projectId, String user);
 
+    /** Whether the user owns (is in charge of) the project. */
+    boolean owns(String projectId, String user);
+
     /** Whether the project is archived (then everything in it is read-only). */
     boolean projectArchived(String projectId);
 
@@ -60,6 +64,17 @@ public interface ProjectAccess {
 
     /** Repositories of the project the agent is in (empty when it's in none). */
     List<ProjectRepo> reposOfAgent(String agentId);
+
+    /** Repositories of the project the task was made in (empty when it was made in none). */
+    List<ProjectRepo> reposOfTask(String taskId);
+
+    /**
+     * Where {@code user} keeps the project's repository at {@code repoLocation} on their own computer, when they said
+     * (a coding task set to run there works in it).
+     */
+    default Optional<String> localRepoPath(String projectId, String repoLocation, String user) {
+        return Optional.empty();
+    }
 
     /**
      * The project's shared context (brief, index of its files and repositories, memory) for a run of this agent, or

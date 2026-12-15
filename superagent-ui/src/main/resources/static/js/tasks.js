@@ -16,20 +16,39 @@ Object.assign(api, {
   createTask: body => fetch("/api/v1/tasks", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   }).then(kbJson),
-  taskDetail: id => fetch("/api/v1/tasks/" + id).then(r => r.json()),
+  taskDetail: async id => {
+    // A detail may be a large body: give up rather than hang the page forever, then ask again fresh if the
+    // browser's cache answered 304 without a body.
+    const r = await taskFetch("/api/v1/tasks/" + id, 30000);
+    if (r.status === 304) return (await taskFetch("/api/v1/tasks/" + id + "?v=" + Date.now(), 30000)).json();
+    return r.json();
+  },
+  taskState: id => fetch("/api/v1/tasks/" + id + "/state").then(r => r.json()),
   taskAgents: () => fetch("/api/v1/tasks/agents").then(r => r.json()),
   taskStatus: id => fetch("/api/v1/tasks/" + id + "/status").then(r => r.json()),
   taskModelChoices: id => fetch("/api/v1/tasks/" + id + "/model-choices").then(r => r.json()),
-  taskEvents: (id, offset) => fetch("/api/v1/tasks/" + id + "/events?offset=" + offset).then(r => r.json()),
+  taskEvents: (id, afterSeq, afterAt, limit) => fetch("/api/v1/tasks/" + id + "/events?after=" + (afterSeq || 0)
+    + "&afterAt=" + encodeURIComponent(afterAt || "") + "&limit=" + (limit || 200)).then(r => r.json()),
+  taskEventsBefore: (id, beforeSeq, limit) => fetch("/api/v1/tasks/" + id + "/events?before=" + beforeSeq
+    + "&limit=" + (limit || 200)).then(r => r.json()),
   taskFiles: id => fetch("/api/v1/files?task=" + encodeURIComponent(id)).then(kbJson),
-  taskMessage: (id, content, images, fileIds) => fetch("/api/v1/tasks/" + id + "/messages", {
+  /** questionId: the question this answers; refused if the task no longer asks it. */
+  taskMessage: (id, content, images, fileIds, questionId) => fetch("/api/v1/tasks/" + id + "/messages", {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ content, images: images || [], fileIds: fileIds || [] }),
+    body: JSON.stringify({ content, images: images || [], fileIds: fileIds || [], questionId: questionId || null }),
   }),
   stopTask: id => fetch("/api/v1/tasks/" + id + "/stop", { method: "POST" }),
+  resumeTask: id => fetch("/api/v1/tasks/" + id + "/resume", { method: "POST" }).then(kbJson),
   runTaskNow: id => fetch("/api/v1/tasks/" + id + "/run-now", { method: "POST" }).then(kbJson),
-  deleteTask: id => fetch("/api/v1/tasks/" + id, { method: "DELETE" }),
+  deleteTask: id => fetch("/api/v1/tasks/" + id, { method: "DELETE" }).then(kbJson),
 });
+
+/** fetch with a deadline, so a slow endpoint shows an error instead of leaving the page blank. */
+function taskFetch(url, ms) {
+  const c = new AbortController();
+  const t = setTimeout(() => c.abort(), ms);
+  return fetch(url, { signal: c.signal }).finally(() => clearTimeout(t));
+}
 
 const TASK_STATUS_LABEL = {
   pending: L("status.pending"), running: L("status.running"), needs_confirmation: L("status.needs_confirmation"),
@@ -55,6 +74,7 @@ const tel = {
   dMeta: document.getElementById("taskDetailMeta"),
   dStatus: document.getElementById("taskDetailStatus"),
   stopBtn: document.getElementById("taskStopBtn"),
+  exportBtn: document.getElementById("taskExportBtn"),
   deleteBtn: document.getElementById("taskDeleteBtn"),
   stream: document.getElementById("taskStream"),
   promptBody: document.getElementById("taskPromptBody"),
@@ -82,6 +102,7 @@ const tel = {
   rel: document.getElementById("taskDetailRel"),
   tags: document.getElementById("taskTags"),
   followBtn: document.getElementById("taskFollowBtn"),
+  resumeBtn: document.getElementById("taskResumeBtn"),
   followList: document.getElementById("taskFollowList"),
   followUps: document.getElementById("taskFollowUps"),
 };
@@ -90,8 +111,11 @@ const task = { id: null, renderedEvents: 0, mergeEl: null, mergeType: null, tool
 
 // "waiting": a complex task whose subtasks are running; it carries on by itself.
 function isActiveStatus(s) { return s === "running" || s === "pending" || s === "waiting"; }
+// A task stopped on a question has nothing running to cancel, but the person can still end it.
+function canStopStatus(s) { return isActiveStatus(s) || s === "needs_confirmation"; }
 
 function showTaskList() {
+  setDetailHash("tasks", null); // back on the list: a refresh stays here
   stopTaskPolling();
   task.id = null;
   taskBack.length = 0;
@@ -121,6 +145,7 @@ async function loadTasks() {
   loadTaskFacets();
   renderWorkSide();
   if (!taskStatus) { await renderTaskSections(); return; }
+  statusTabsEl.hidden = true;
   try { const res = await api.listTasks(taskPage, taskStatus, taskNarrow); page = res && res.data; } catch (e) { /* ignore */ }
   list = (page && page.items) || [];
   tfEl.sum.textContent = page && taskNarrow.tag
@@ -238,7 +263,7 @@ function wsPreview(projectId, row) {
       const li = document.createElement("li");
       li.className = "ws-task" + (taskNarrow.project === projectId && taskStatus === sec.key ? " is-active" : "");
       const dot = document.createElement("span");
-      dot.className = "ws-dot is-" + (sec.key === "active" ? "running" : sec.key);
+      dot.className = sec.key === "all" ? "" : "ws-dot is-" + (sec.key === "active" ? "running" : sec.key);
       const name = document.createElement("span");
       name.className = "ws-task__title";
       name.textContent = L(sec.label);
@@ -255,6 +280,7 @@ function wsPreview(projectId, row) {
 
 function pickWorkView(key) {
   taskStatus = key;
+  taskTab = null;
   taskNarrow.project = "";
   taskPage = 1;
   loadTasks();
@@ -262,94 +288,78 @@ function pickWorkView(key) {
 
 function pickWorkProject(id, status) {
   taskNarrow.project = id;
+  taskTab = null;
   taskStatus = status || "";
   workOpenProjects.add(id);
   taskPage = 1;
   loadTasks();
 }
 
-// ---------- the list in sections by status: what needs the user first, finished work last ----------
-// Each section asks for its own tasks, so paging doesn't split a section across pages.
+// ---------- "all tasks" as tabs by status: what needs the user first, finished work last ----------
+// Each tab pages through its own status; with none picked, "All" opens.
 const TASK_SECTIONS = [
-  { key: "needs_confirmation", label: "work.secConfirm", limit: 20 },
-  { key: "active", label: "work.secActive", limit: 20 },
-  { key: "error", label: "work.secError", limit: 20 },
-  { key: "done", label: "work.secDone", limit: 10 },
-  { key: "stopped", label: "work.secStopped", limit: 10, folded: true },
+  { key: "needs_confirmation", label: "work.secConfirm" },
+  { key: "active", label: "work.secActive" },
+  { key: "error", label: "work.secError" },
+  { key: "done", label: "work.secDone" },
+  { key: "stopped", label: "work.secStopped" },
 ];
-const sectionLimit = {};
-const sectionFolded = new Set(TASK_SECTIONS.filter(x => x.folded).map(x => x.key));
+const TASK_TABS = [{ key: "all", label: "work.secAll" }, ...TASK_SECTIONS];
+const statusTabsEl = document.getElementById("taskStatusTabs");
+let taskTab = null;
 let sectionsToken = 0;
 
 async function renderTaskSections() {
   const token = ++sectionsToken;
-  const pages = await Promise.all(TASK_SECTIONS.map(sec =>
-    api.listTasks(1, sec.key, taskNarrow, sectionLimit[sec.key] || sec.limit)
-      .then(res => (res && res.data) || null).catch(() => null)));
+  const counts = await Promise.all(TASK_TABS.map(sec => api.listTasks(1, sec.key === "all" ? "" : sec.key, taskNarrow, 1)
+    .then(res => (res && res.data) || null).catch(() => null)));
   if (token !== sectionsToken) return; // a newer load is drawing the list
-  tel.pager.hidden = true;
+  if (!taskTab) taskTab = "all";
+  let page = null;
+  try { const res = await api.listTasks(taskPage, taskTab === "all" ? "" : taskTab, taskNarrow); page = res && res.data; } catch (e) { /* ignore */ }
+  if (token !== sectionsToken) return;
+  renderStatusTabs(counts);
+  const all = counts[0];
+  tfEl.sum.textContent = taskNarrow.tag ? L("tasks.filterSum", { n: (all && all.total) || 0,
+    spend: "$" + Number((all && all.spend) || 0).toFixed(2) }) : "";
+  if (page) taskPage = page.page;
+  renderTaskPager(page);
+  const list = (page && page.items) || [];
   tel.rows.innerHTML = "";
-  const total = pages.reduce((n, p) => n + (p ? p.total : 0), 0);
-  tfEl.sum.textContent = taskNarrow.tag ? L("tasks.filterSum", { n: total,
-    spend: "$" + pages.reduce((n, p) => n + Number((p && p.spend) || 0), 0).toFixed(2) }) : "";
-  tel.empty.hidden = total > 0;
-  const all = pages.flatMap(p => (p && p.items) || []);
-  tel.rows.closest("table").classList.toggle("is-solo", new Set(all.map(t => t.createdBy)).size <= 1);
-  TASK_SECTIONS.forEach((sec, i) => {
-    const page = pages[i];
-    if (!page || !page.total) return;
-    const folded = sectionFolded.has(sec.key);
-    tel.rows.appendChild(sectionHead(sec, page.total, folded));
-    if (folded) return;
-    page.items.forEach(t => {
-      tel.rows.appendChild(taskRow(t));
-      if (taskExpanded.has(t.id)) showSubtaskRows(t);
+  tel.empty.hidden = list.length > 0;
+  tel.rows.closest("table").classList.toggle("is-solo", new Set(list.map(t => t.createdBy)).size <= 1);
+  list.forEach(t => {
+    tel.rows.appendChild(taskRow(t));
+    if (taskExpanded.has(t.id)) showSubtaskRows(t);
+  });
+}
+
+function renderStatusTabs(counts) {
+  statusTabsEl.hidden = false;
+  statusTabsEl.innerHTML = "";
+  TASK_TABS.forEach((sec, i) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.setAttribute("role", "tab");
+    const active = sec.key === taskTab;
+    b.className = "t-status-tab" + (active ? " is-active" : "");
+    b.setAttribute("aria-selected", String(active));
+    const dot = document.createElement("span");
+    dot.className = sec.key === "all" ? "" : "ws-dot is-" + (sec.key === "active" ? "running" : sec.key);
+    const name = document.createElement("span");
+    name.textContent = L(sec.label);
+    const n = document.createElement("span");
+    n.className = "t-status-tab__count";
+    n.textContent = (counts[i] && counts[i].total) || 0;
+    if (sec.key === "all") b.append(name, n); else b.append(dot, name, n);
+    b.addEventListener("click", () => {
+      if (active) return;
+      taskTab = sec.key;
+      taskPage = 1;
+      renderTaskSections();
     });
-    if (page.total > page.items.length) tel.rows.appendChild(sectionMore(sec, page.total - page.items.length));
+    statusTabsEl.appendChild(b);
   });
-}
-
-function sectionHead(sec, count, folded) {
-  const tr = document.createElement("tr");
-  tr.className = "t-section is-" + sec.key + (folded ? " is-folded" : "");
-  const td = document.createElement("td");
-  td.colSpan = 9;
-  const caret = document.createElement("span");
-  caret.className = "t-section__caret";
-  const dot = document.createElement("span");
-  dot.className = "ws-dot is-" + (sec.key === "active" ? "running" : sec.key);
-  const name = document.createElement("span");
-  name.className = "t-section__name";
-  name.textContent = L(sec.label);
-  const n = document.createElement("span");
-  n.className = "t-section__count";
-  n.textContent = count;
-  td.append(caret, dot, name, n);
-  tr.appendChild(td);
-  tr.title = L(folded ? "work.expand" : "work.collapse");
-  tr.addEventListener("click", () => {
-    if (folded) sectionFolded.delete(sec.key); else sectionFolded.add(sec.key);
-    renderTaskSections();
-  });
-  return tr;
-}
-
-function sectionMore(sec, left) {
-  const tr = document.createElement("tr");
-  tr.className = "t-section-more";
-  const td = document.createElement("td");
-  td.colSpan = 9;
-  const b = document.createElement("button");
-  b.type = "button";
-  b.className = "link-btn";
-  b.textContent = L("work.showMore", { n: left });
-  b.addEventListener("click", () => {
-    sectionLimit[sec.key] = (sectionLimit[sec.key] || sec.limit) + 30;
-    renderTaskSections();
-  });
-  td.appendChild(b);
-  tr.appendChild(td);
-  return tr;
 }
 
 // ---------- a complex task's subtasks, as a tree under it in the list ----------
@@ -456,10 +466,19 @@ function filterByTag(tag) {
   loadTasks();
 }
 
-/** general | coding | complex | article | subtask (a complex task's part). */
+/** What a task's kind is called: a work type task, its work type's own name ("写技术方案"); a plugin's kind, its name. */
+function taskKindLabel(t) {
+  const kind = taskKind(t);
+  return kind === "worktype" && t.workType ? t.workType
+    : (kind === "split" || kind === "plugin") && t.kindLabel ? t.kindLabel : L("tasks.kind_" + kind);
+}
+
+/** general | worktype | plugin (a kind a plugin brings) | split (one that splits into subtasks) | subtask. */
 function taskKind(t) {
   if (t.parentId) return "subtask";
-  return t.flow === "coding" || t.flow === "complex" || t.flow === "article" ? t.flow : "general";
+  if (t.splits) return "split";
+  if (t.kindLabel) return "plugin";
+  return t.flow === "worktype" ? "worktype" : "general";
 }
 
 /** "Waiting: A, B to finish", or why it can't start on its own; "" for a task that waits for nothing. */
@@ -543,7 +562,7 @@ function taskRow(t, opts = {}) {
   const title = document.createElement("div");
   title.className = "t-title";
   const kind = taskKind(t);
-  if (kind === "complex" && t.subtasks) {
+  if (kind === "split" && t.subtasks) {
     const tree = document.createElement("button");
     tree.type = "button";
     tree.className = "t-tree";
@@ -569,6 +588,7 @@ function taskRow(t, opts = {}) {
     title.appendChild(src);
   }
   title.appendChild(taskNumberEl(t));
+  if (t.requirement) title.appendChild(taskRequirementEl(t));
   tdTask.appendChild(title);
   const wait = waitText(t);
   if (wait) {
@@ -583,10 +603,11 @@ function taskRow(t, opts = {}) {
   const tdKind = document.createElement("td");
   const kindPill = document.createElement("span");
   kindPill.className = "t-kind is-" + kind;
-  kindPill.textContent = L("tasks.kind_" + kind);
+  // A work type task names its work type: that's what the person chose ("写技术方案"), not the engine behind it.
+  kindPill.textContent = taskKindLabel(t);
   kindPill.title = L("tasks.kindHint_" + kind);
   // A complex task: how many of its subtasks are over, in the same pill.
-  if (kind === "complex" && t.subtasks) {
+  if (kind === "split" && t.subtasks) {
     const n = document.createElement("b");
     n.textContent = t.subtasksFinished + "/" + t.subtasks;
     kindPill.appendChild(n);
@@ -667,7 +688,7 @@ function statusBadge(status) {
 }
 
 /** A complex task whose subtasks are all over and that is at work again: it is writing the summary. */
-const summingUp = t => t.flow === "complex" && t.subtasks > 0 && t.subtasksFinished >= t.subtasks
+const summingUp = t => t.splits && t.subtasks > 0 && t.subtasksFinished >= t.subtasks
   && (t.status === "running" || t.status === "pending");
 
 function listStatusBadge(t) {
@@ -677,10 +698,49 @@ function listStatusBadge(t) {
 }
 
 async function deleteTask(t) {
-  if (!window.confirm(L("tasks.deleteConfirm", { name: t.title }))) return;
-  try { await api.deleteTask(t.id); } catch (e) { /* ignore */ }
+  if (!await confirmTaskAction(t, "delete")) return;
+  try {
+    await api.deleteTask(t.id);
+    showToast(L("tasks.deleteSuccess"), false);
+  } catch (e) {
+    showToast(L("tasks.deleteFailed", { reason: e.message }), true);
+    return;
+  }
   if (task.id === t.id) showTaskList();
   await loadTasks();
+}
+
+/** A deliberate task action always gets the same application confirmation, not a browser-native prompt. */
+async function confirmTaskAction(t, action) {
+  const note = action === "stop"
+    ? (t.status === "needs_confirmation" ? L("tasks.stopWaitingConfirm") : L("tasks.stopConfirm", { title: t.title || "" }))
+    : action === "resume" ? L("tasks.resumeConfirm")
+      : action === "export" ? L("tasks.exportConfirm")
+        : L("tasks.deleteConfirm", { name: t.title || "" });
+  return uiConfirm({
+    tone: action === "delete" || action === "stop" ? "danger" : "warn",
+    title: L("tasks." + action), name: t.title || "", label: L("tasks.actionTask"), note,
+    confirmText: L("tasks." + action),
+  });
+}
+
+async function exportTask(t) {
+  if (!await confirmTaskAction(t, "export")) return;
+  try {
+    const response = await fetch("/api/v1/tasks/" + encodeURIComponent(t.id) + "/export?scope=summary");
+    if (!response.ok) throw new Error(L("tasks.exportHttpFailed", { status: response.status }));
+    const blob = await response.blob();
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 0);
+    showToast(L("tasks.exportSuccess"), false);
+  } catch (e) {
+    showToast(L("tasks.exportFailed", { reason: e.message }), true);
+  }
 }
 
 // Where the back button goes: the task (and tab) shown before this one, or the page the task was opened from.
@@ -698,25 +758,65 @@ async function openTask(id, opts = {}) {
     }
   }
   task.id = id;
+  setDetailHash("tasks", id);
   task.renderedEvents = 0;
+  task.lastSeq = 0;
+  task.lastAt = "";
+  task.firstSeq = 0;
+  task.loadedEvents = 0;
+  task.eventsTotal = 0;
+  task.idlePolls = 0;
   task.mergeEl = null;
   task.mergeType = null;
   task.toolGroup = null;
   tel.listView.hidden = true;
   tel.detailView.hidden = false;
   tel.stream.innerHTML = "";
+  tel.dTitle.textContent = L("tasks.loadingDetail");
+  const waiting = document.createElement("p");
+  waiting.className = "task-stream__empty task-stream__loading";
+  waiting.textContent = L("tasks.loadingDetail");
+  tel.stream.appendChild(waiting);
   let res;
-  try { res = await api.taskDetail(id); } catch (e) { showTaskList(); return; }
+  try {
+    res = await api.taskDetail(id);
+  } catch (e) {
+    if (task.id === id) renderDetailError(id);
+    return;
+  }
   const d = res && res.data;
-  if (!d) { showTaskList(); return; }
+  if (!d) {
+    if (task.id === id) renderDetailError(id);
+    return;
+  }
+  if (task.id !== id) return; // another task was opened meanwhile
   renderDetail(d);
+}
+
+/** A detail that could not be loaded stays on the page, says so, and offers another try. */
+function renderDetailError(id) {
+  tel.stream.innerHTML = "";
+  const box = document.createElement("div");
+  box.className = "task-stream__empty task-stream__error";
+  const p = document.createElement("p");
+  p.textContent = L("tasks.detailFailed");
+  const retry = document.createElement("button");
+  retry.type = "button";
+  retry.className = "btn btn--sm";
+  retry.textContent = L("common.retry");
+  retry.addEventListener("click", () => openTask(id));
+  box.append(p, retry);
+  tel.stream.appendChild(box);
+  tel.dTitle.textContent = L("tasks.detailFailedShort");
 }
 
 function renderDetail(d) {
   const t = d.task;
+  task.title = t.title;
   task.general = !!(d.harness && d.harness.general); // before the run log is drawn: its tool calls start folded
   tel.dTitle.replaceChildren(t.title, taskNumberEl(t));
-  const meta = [L("tasks.kind_" + taskKind(t)), TASK_SOURCE_LABEL[t.source] || t.source, t.repo, t.branch].filter(Boolean).join(" · ");
+  if (t.requirement) tel.dTitle.appendChild(taskRequirementEl(t));
+  const meta = [taskKindLabel(t), TASK_SOURCE_LABEL[t.source] || t.source, t.repo, t.branch].filter(Boolean).join(" · ");
   tel.dMeta.textContent = meta;
   if (t.source === "automation") linkScheduledTask(t.id);
 
@@ -733,6 +833,12 @@ function renderDetail(d) {
   task.toolGroup = null;
   coalesce(timeline).forEach(appendStreamItem);
   task.renderedEvents = (d.events || []).length;
+  task.eventsTotal = d.eventsTotal || task.renderedEvents;
+  task.loadedEvents = task.renderedEvents;
+  task.firstSeq = task.renderedEvents ? d.events[0].seq : 0;
+  task.lastSeq = task.renderedEvents ? d.events[task.renderedEvents - 1].seq : 0;
+  task.lastAt = task.renderedEvents ? d.events[task.renderedEvents - 1].createdAt : "";
+  renderLoadEarlier();
   if (timeline.length === 0) {
     const empty = document.createElement("p");
     empty.className = "task-stream__empty";
@@ -740,6 +846,9 @@ function renderDetail(d) {
     tel.stream.appendChild(empty);
   }
 
+  // Where a task really works when that isn't its pooled workspace: a coding task's worktree, perhaps on a Worker.
+  const w = d.harness && d.harness.extra && d.harness.extra.workspace;
+  task.workplace = w && w.dir ? { taskId: t.id, dir: w.dir, machine: w.machine || null } : null;
   updateStatusUi(t);
   renderWait(t);
   renderFacts(t);
@@ -747,7 +856,7 @@ function renderDetail(d) {
   renderTaskTags(t);
   task.current = t;
   task.relKey = null;
-  tel.subtasksTab.hidden = t.flow !== "complex";
+  tel.subtasksTab.hidden = !t.splits;
   tel.subtasksTab.textContent = L("tasks.tabSubtasks", { n: t.subtasks || 0 });
   loadTaskRelations(t);
   task.harness = !!d.harness;
@@ -762,14 +871,17 @@ function renderDetail(d) {
   // A finished task opens on what it came up with; one still at work on its run log.
   const last = [...(d.events || [])].reverse().find(e => e.type === "result");
   renderTaskOutput(task.general ? generalNote(d) : last ? last.payload : null, t);
-  // A complex task still at work opens on its subtasks: that is where its progress is. A general task always opens
-  // on what it produced.
+  // A complex task still at work opens on its subtasks: that is where its progress is. A general task opens on
+  // its run while it is still at work, and on what it produced once it is done.
   const answered = last || (d.harness && d.harness.delivery);
-  // A writing task opens on its final draft once delivered, on its run while at work.
-  setTaskTab(d.harness && d.harness.harness === "subtitle" ? "ssub"
-    : d.harness && d.harness.harness === "article" ? (t.status === "done" ? "afinal" : "run")
-    : task.general && !(t.flow === "complex" && t.subtasks && isActiveStatus(t.status)) ? "output"
-    : answered && t.status === "done" ? "output" : t.flow === "complex" && t.subtasks ? "subtasks" : "run");
+  const defaultTab = task.general
+    ? (t.splits && t.subtasks && isActiveStatus(t.status) ? "subtasks" : t.status === "done" ? "output" : "run")
+    : answered && t.status === "done" ? "output" : t.splits && t.subtasks ? "subtasks" : "run";
+  // The tab this browser last used, when this task has it (a subtask tab only exists for a complex one); the saved
+  // value is read before the default is applied, or the default would overwrite it.
+  const savedTab = remembered("superagent.task.tab", null);
+  const savedBtn = savedTab && tel.tabs.querySelector('[data-tab="' + savedTab + '"]');
+  setTaskTab(savedBtn && !savedBtn.hidden ? savedTab : defaultTab);
   loadTaskFiles(t.id);
   task.choiceKey = t.status + "|" + t.model;
   loadModelChoices(t);
@@ -866,6 +978,7 @@ function generalNote(d) {
 
 // Detail tabs: Prompt / Model choice / Conversation (run log + coding phases) / Output / Session.
 function setTaskTab(tab) {
+  remember("superagent.task.tab", tab);
   tel.tabs.querySelectorAll(".model-tab").forEach(b => b.classList.toggle("is-active", b.dataset.tab === tab));
   tel.detailView.querySelectorAll("[data-pane-tab]").forEach(p => { p.hidden = p.dataset.paneTab !== tab; });
   if (tab === "run") scrollRunToEnd();
@@ -881,6 +994,55 @@ tel.tabs.addEventListener("click", e => {
 function scrollRunToEnd() {
   scrollStream();
   requestAnimationFrame(scrollStream);
+}
+
+/** Older events load a page at a time; the button sits at the top of the run log. */
+function renderLoadEarlier() {
+  const old = tel.stream.querySelector(".task-load-earlier");
+  if (old) old.remove();
+  if (!task.id || !task.eventsTotal || task.loadedEvents >= task.eventsTotal) return;
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "task-load-earlier";
+  btn.textContent = L("tasks.loadEarlier", { n: task.eventsTotal - task.loadedEvents });
+  btn.addEventListener("click", async () => {
+    if (btn.disabled) return;
+    btn.disabled = true;
+    const id = task.id;
+    try {
+      const res = await api.taskEventsBefore(id, task.firstSeq, 200);
+      const list = (res && res.data) || [];
+      if (task.id !== id) return;
+      if (!list.length) { btn.remove(); return; }
+      // Draw the older items into a detached box (appendStreamItem writes to tel.stream), then put them under
+      // the button so the log keeps its order.
+      const box = document.createElement("div");
+      const real = tel.stream;
+      const group = task.toolGroup;
+      const at = task.lastEventAt;
+      task.toolGroup = null;
+      tel.stream = box;
+      try {
+        coalesce(list.map(e => ({ kind: e.type, payload: e.payload, at: e.createdAt }))).forEach(appendStreamItem);
+      } finally {
+        tel.stream = real;
+        task.toolGroup = group;
+        task.lastEventAt = at;
+      }
+      const frag = document.createDocumentFragment();
+      while (box.firstChild) frag.appendChild(box.firstChild);
+      tel.stream.insertBefore(frag, btn.nextSibling);
+      task.firstSeq = list[0].seq;
+      task.loadedEvents += list.length;
+      btn.disabled = false;
+      if (task.loadedEvents >= task.eventsTotal || list.length < 200) { btn.remove(); return; }
+      btn.textContent = L("tasks.loadEarlier", { n: task.eventsTotal - task.loadedEvents });
+    } catch (e) {
+      btn.disabled = false;
+      showToast(e.message || L("tasks.detailFailedShort"), true);
+    }
+  });
+  tel.stream.insertBefore(btn, tel.stream.firstChild);
 }
 
 /**
@@ -943,6 +1105,15 @@ function formatDateTime(iso) {
   const p = n => String(n).padStart(2, "0");
   return d.getFullYear() + "/" + p(d.getMonth() + 1) + "/" + p(d.getDate())
     + " " + p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+}
+
+/** The requirement of its project the task is done for ("需求 #12"). */
+function taskRequirementEl(t) {
+  const el = document.createElement("span");
+  el.className = "t-req";
+  el.textContent = L("rq.taskOf", { label: t.requirement });
+  el.title = L("rq.taskOfHint");
+  return el;
 }
 
 /** The task's number ("#12"), what people quote; a click copies it. Before numbering existed: the short uuid. */
@@ -1018,6 +1189,9 @@ function appendStreamItem(item) {
   // The CLI's own system events carry just its session id: noise. SuperAgent's notes (moving to a stronger
   // model after a failure) are worth showing.
   if (type === "system" && (!item.payload || /^[0-9a-f-]{36}$/i.test(item.payload.trim()))) return;
+  // Thinking is not kept (and thinking stored before this rule is not shown): the log says what was done,
+  // not what was considered.
+  if (type === "thinking") return;
 
   // A run of tool calls folds into one compact, collapsible block (one row per call).
   if (type === "tool_use" || type === "tool_result") { appendToolEvent(item); return; }
@@ -1093,7 +1267,7 @@ function ensureToolGroup() {
   const head = document.createElement("button");
   head.type = "button";
   head.className = "evtools__head";
-  head.setAttribute("aria-expanded", String(!task.general)); // a general task's calls start folded
+  head.setAttribute("aria-expanded", "false"); // folded: a long run's calls would fill the page; the header sums them up
   const chev = document.createElement("span");
   chev.className = "evtools__chev";
   const count = document.createElement("span");
@@ -1106,28 +1280,39 @@ function ensureToolGroup() {
     head.setAttribute("aria-expanded", String(!open));
     list.hidden = open;
   });
-  list.hidden = !!task.general;
+  list.hidden = true;
   el.append(head, list);
   tel.stream.appendChild(el);
   task.mergeEl = null;
   task.mergeType = null;
-  task.toolGroup = { list, count, n: 0, pendingRow: null };
+  task.toolGroup = { list, count, n: 0, done: 0, names: {}, pendingRow: null };
+  refreshToolHeader(task.toolGroup);
   return task.toolGroup;
+}
+
+/** "Bash: /bin/zsh -lc 'git status'" -> name Bash, command the rest; "Bash" -> just the name. */
+function splitTool(payload) {
+  const text = (payload || "").trim();
+  const m = /^([A-Za-z][\w.-]*)\s*[:：]\s*([\s\S]*)$/.exec(text);
+  return m ? { name: m[1], command: m[2].trim() } : { name: text.split(/\s+/)[0] || "", command: "" };
 }
 
 function appendToolEvent(item) {
   const g = ensureToolGroup();
   if (item.kind === "tool_use") {
-    g.pendingRow = addToolRow(g, "using", item.payload || "", "");
+    // Its result never came (some tools send none): don't leave that row spinning while the next one runs.
+    if (g.pendingRow) finishToolRow(g.pendingRow, "");
+    const t = splitTool(item.payload);
+    g.pendingRow = addToolRow(g, "using", t.name, t.command, "");
   } else { // tool_result: fill in the call it belongs to, or stand alone if orphaned
     if (g.pendingRow) finishToolRow(g.pendingRow, item.payload || "");
-    else addToolRow(g, "done", "", item.payload || "");
+    else addToolRow(g, "done", "", "", item.payload || "");
     g.pendingRow = null;
   }
   scrollStream();
 }
 
-function addToolRow(g, state, name, result) {
+function addToolRow(g, state, name, command, result) {
   const row = document.createElement("div");
   row.className = "evtool is-" + state;
   const btn = document.createElement("button");
@@ -1143,12 +1328,25 @@ function addToolRow(g, state, name, result) {
   const nameEl = document.createElement("b");
   nameEl.textContent = name;
   text.append(lead, nameEl);
+  if (command) {
+    const cmd = document.createElement("span");
+    cmd.className = "evtool__cmd";
+    cmd.textContent = command; // one line, ellipsized; the whole thing is in the detail
+    text.append(cmd);
+  }
   const chev = document.createElement("span");
   chev.className = "evtool__chev";
   btn.append(icon, text, chev);
   const detail = document.createElement("div");
   detail.className = "evtool__detail";
   detail.hidden = true;
+  if (command) {
+    const full = document.createElement("div");
+    full.className = "evtool__cmd-full";
+    full.textContent = command;
+    detail.appendChild(full);
+    row.dataset.hasDetail = "1";
+  }
   const body = document.createElement("div");
   body.className = "ev__body";
   detail.appendChild(body);
@@ -1161,18 +1359,35 @@ function addToolRow(g, state, name, result) {
   row.append(btn, detail);
   g.list.appendChild(row);
   g.n += 1;
-  g.count.textContent = L(g.n === 1 ? "ev.toolCall" : "ev.toolCalls", { n: g.n });
-  const handle = { row, lead, body };
+  const tool = name || "";
+  g.names[tool] = (g.names[tool] || 0) + 1;
+  const handle = { row, lead, body, g, name: tool };
+  row._handle = handle;
   if (result) finishToolRow(handle, result);
+  refreshToolHeader(g);
   return handle;
 }
 
+/** The header line: how many calls of each tool, and how many have finished — the same command isn't repeated. */
+function refreshToolHeader(g) {
+  const parts = Object.entries(g.names).sort((a, b) => b[1] - a[1])
+      .map(([name, n]) => name ? L("ev.toolCount", { name, n }) : L("ev.toolCalls", { n }));
+  const summary = parts.join(" · ") || L("ev.toolCalls", { n: g.n });
+  g.count.textContent = g.n === 0 ? summary : summary + " · " + L("ev.doneCount", { done: g.done, n: g.n });
+}
+
 function finishToolRow(handle, result) {
+  if (handle.row.dataset.done === "1") return;
+  handle.row.dataset.done = "1";
   handle.row.className = "evtool is-done";
   handle.lead.textContent = L("ev.usedTool");
   if ((result || "").trim()) {
     handle.body.textContent = result;
     handle.row.dataset.hasDetail = "1";
+  }
+  if (handle.g) {
+    handle.g.done += 1;
+    refreshToolHeader(handle.g);
   }
 }
 
@@ -1182,8 +1397,16 @@ function finishAllToolRows() {
     row.className = "evtool is-done";
     const lead = row.querySelector(".evtool__lead");
     if (lead) lead.textContent = L("ev.usedTool");
+    const h = row._handle;
+    if (h && h.g && row.dataset.done !== "1") {
+      row.dataset.done = "1";
+      h.g.done += 1;
+    }
   });
-  if (task.toolGroup) task.toolGroup.pendingRow = null;
+  if (task.toolGroup) {
+    refreshToolHeader(task.toolGroup);
+    task.toolGroup.pendingRow = null;
+  }
 }
 
 // While a task runs, a line under its log says it's still at work and how long since the last thing it showed: some
@@ -1216,9 +1439,11 @@ function updateStatusUi(t) {
   // agent is running in it); say so instead of "running".
   const waiting = t.status === "pending" && !!t.sessionId;
   tel.steerInput.placeholder = waiting ? L("tasks.steerWaiting") : busy ? L("tasks.steerBusy") : L("tasks.steer");
-  tel.stopBtn.disabled = !busy;
+  tel.stopBtn.disabled = !canStopStatus(t.status);
   // Carrying on: once it has come to something, and not for a subtask (its complex task carries on instead).
-  tel.followBtn.hidden = !!t.parentId || !["done", "error", "stopped"].includes(t.status);
+  // A failed or stopped task goes on as itself; "carry on" starts new work from a finished one.
+  tel.resumeBtn.hidden = !!t.parentId || !["error", "stopped"].includes(t.status);
+  tel.followBtn.hidden = !!t.parentId || t.status !== "done";
   renderConfirmBar(t);
 }
 
@@ -1227,11 +1452,34 @@ function updateStatusUi(t) {
 // reply box answer it in one click, and anything more goes in the box itself.
 function renderConfirmBar(t) {
   const waiting = t.status === "needs_confirmation";
-  tel.confirmBar.hidden = !waiting;
-  tel.steerForm.classList.toggle("has-confirm", waiting);
-  if (waiting) tel.confirmGo.disabled = false;
-  refreshConfirmChoices();
+  if (waiting) {
+    tel.confirmGo.disabled = false;
+    refreshConfirmChoices();
+  }
+  syncConfirmBar(t);
+  if (waiting) loadTaskQuestion(t); else task.question = null;
 }
+
+// The one-click buttons are a shortcut, not the only way in: once you start typing an instruction they step
+// aside, and clearing the box brings them back. The box itself always reaches the task.
+function syncConfirmBar(t) {
+  const current = t || task.current;
+  const waiting = !!current && current.status === "needs_confirmation";
+  const typing = tel.steerInput.value.trim() !== "";
+  tel.confirmBar.hidden = !waiting || typing;
+  tel.steerForm.classList.toggle("has-confirm", waiting && !typing);
+}
+
+/** What the open task asks, so an answer names it; once per stop, so it is the question that was on the page. */
+async function loadTaskQuestion(t) {
+  const key = t.id + "|" + t.updatedAt;
+  if (task.question && task.question.key === key) return;
+  task.question = { key, id: null };
+  const cards = await api.taskCards([t.id]).catch(() => null);
+  if (task.question && task.question.key === key) task.question.id = cards && cards[0] && cards[0].question && cards[0].question.id;
+}
+
+const askedQuestionId = () => (task.question && task.question.id) || null;
 
 // The answers the task's question offers ("👉 下一步：回复「A」或「B」") become the buttons; without any, the
 // generic "confirm and continue".
@@ -1255,11 +1503,12 @@ tel.confirmGo.addEventListener("click", () => sendConfirm(L("tasks.confirmReply"
 async function sendConfirm(text, btn) {
   if (!task.id) return;
   btn.disabled = true;
-  const res = await api.taskMessage(task.id, text, [], []).catch(() => null);
+  const res = await api.taskMessage(task.id, text, [], [], askedQuestionId()).catch(() => null);
   if (!res || !res.ok) {
     const body = res && await res.json().catch(() => null);
     showToast((body && body.message) || L("tasks.steerFailed"), true);
     btn.disabled = false;
+    if (res && res.status === 409) openTask(task.id); // it moved on: show where it stands now
     return;
   }
   tel.confirmBar.hidden = true;
@@ -1281,11 +1530,38 @@ function taskModelLabel(t) {
 
 function renderFacts(t) {
   fillFacts(tel.facts, factsOf(t));
+  renderTaskRequirement(t);
+}
+
+/** The requirements the task serves, under the facts: each one's title, and a click opens it. */
+function renderTaskRequirement(t) {
+  const box = document.getElementById("taskReq");
+  const list = document.getElementById("taskReqList");
+  const refs = (t.requirements && t.requirements.length)
+    ? t.requirements
+    : (t.requirement ? [{ label: t.requirement, title: t.requirementTitle || "", link: t.requirementLink }] : []);
+  box.hidden = refs.length === 0;
+  list.textContent = "";
+  refs.forEach(r => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "task-req__link";
+    const label = document.createElement("span");
+    label.className = "task-req__label";
+    label.textContent = r.label;
+    btn.append(label, document.createTextNode(r.title || ""));
+    btn.onclick = r.link ? () => {
+      const [projectId, key] = r.link.split("|");
+      rqOpenIn(projectId || null, key);
+    } : null;
+    btn.disabled = !r.link;
+    list.append(btn);
+  });
 }
 
 function factsOf(t) {
   const facts = [
-    [L("tasks.kind"), L("tasks.kind_" + taskKind(t)), L("tasks.kindHint_" + taskKind(t))],
+    [L("tasks.kind"), taskKindLabel(t), L("tasks.kindHint_" + taskKind(t))],
     [L("tasks.agent"), agentLabel(t.agentType)],
     [L("tasks.model"), taskModelLabel(t)],
     // No effort setting exists yet: tasks run at the CLI's default.
@@ -1304,12 +1580,18 @@ function factsOf(t) {
   return facts;
 }
 
+function workplaceText(t) {
+  const w = task.workplace && task.workplace.taskId === t.id ? task.workplace : null;
+  if (!w) return t.workspaceDir || "—";
+  return w.dir + " (" + (w.machine ? L("hn.onWorker", { name: w.machine }) : L("hn.thisServer")) + ")";
+}
+
 function renderSessionInfo(t) {
   const state = t.sessionState ? L("tasks.sessionState." + t.sessionState) : "—";
   fillFacts(tel.sessionInfo, [
     [L("tasks.sessionId"), t.sessionId || L("tasks.sessionNone")],
     [L("tasks.sessionState"), state],
-    [L("tasks.workspace"), t.workspaceDir || "—"],
+    [L("tasks.workspace"), workplaceText(t)],
     [L("tasks.agentType"), t.agentType ? agentLabel(t.agentType) + " (" + t.agentType + ")" : "—"],
     [L("tasks.model"), taskModelLabel(t)],
     [L("tasks.effort"), L("tasks.effortDefault"), L("tasks.effortHint")],
@@ -1368,26 +1650,45 @@ function renderPhases(phases) {
 function startTaskPolling() {
   stopTaskPolling();
   task.polling = true;
-  task.pollTimer = setTimeout(pollLoop, 1500);
+  task.pollTimer = setTimeout(pollLoop, taskPollDelay());
 }
 function stopTaskPolling() {
   task.polling = false;
   if (task.pollTimer) { clearTimeout(task.pollTimer); task.pollTimer = null; }
 }
+/** Busy tasks poll often; a quiet or hidden page backs off rather than asking every 1.5s. */
+function taskPollDelay() {
+  if (document.hidden) return 15000;
+  return (task.idlePolls || 0) > 3 ? 5000 : 1500;
+}
 async function pollLoop() {
   await pollTask();
-  if (task.polling) task.pollTimer = setTimeout(pollLoop, 1500);
+  if (task.polling) task.pollTimer = setTimeout(pollLoop, taskPollDelay());
 }
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && task.polling) { // back on screen: catch up at once, then keep the normal cadence
+    if (task.pollTimer) clearTimeout(task.pollTimer);
+    task.pollTimer = setTimeout(pollLoop, 0);
+  }
+});
 
 async function pollTask() {
   const id = task.id;
   if (!id) { stopTaskPolling(); return; }
   try {
-    const [evRes, stRes] = await Promise.all([api.taskEvents(id, task.renderedEvents), api.taskStatus(id)]);
+    // Only what came after the newest event the page holds: the server reads a page, not the whole stream.
+    const [evRes, stRes] = await Promise.all([api.taskEvents(id, task.lastSeq, task.lastAt, 200), api.taskStatus(id)]);
     if (task.id !== id) return; // another task was opened meanwhile
     const newEvents = (evRes && evRes.data) || [];
+    task.idlePolls = newEvents.length ? 0 : (task.idlePolls || 0) + 1;
     coalesce(newEvents.map(e => ({ kind: e.type, payload: e.payload, at: e.createdAt }))).forEach(appendStreamItem);
     task.renderedEvents += newEvents.length;
+    task.loadedEvents += newEvents.length;
+    task.eventsTotal = Math.max(task.eventsTotal || 0, task.loadedEvents);
+    if (newEvents.length) {
+      task.lastSeq = Math.max(task.lastSeq, newEvents[newEvents.length - 1].seq);
+      task.lastAt = newEvents[newEvents.length - 1].createdAt || task.lastAt;
+    }
     const result = [...newEvents].reverse().find(e => e.type === "result");
     // A general task's Output comes from its record (refetched below), not whatever turn answered last (the checker).
     if (result && !task.general) renderTaskOutput(result.payload, null);
@@ -1401,19 +1702,19 @@ async function pollTask() {
     loadTaskRelations(t); // refetched only when its subtasks or its status moved on
     // The model is decided before the task starts, and again whenever it moves to a dearer one after failing.
     if (task.choiceKey !== t.status + "|" + t.model) { task.choiceKey = t.status + "|" + t.model; loadModelChoices(t); loadTaskUsage(t.id); }
-    // Phases only change when the task moves on: refetch the (large) detail then, not every poll. A harness-run task
-    // also records each check as it runs, so new events mean its checks may have moved on.
+    // Phases only change when the task moves on: refetch the (small) flow state then, not the whole detail. A
+    // harness-run task also records each check as it runs, so new events mean its checks may have moved on.
     const phaseKey = t.status + "|" + t.progress;
     const harnessMoved = task.harness && newEvents.length && Date.now() - (task.harnessAt || 0) > 4000;
     if (task.hasPhases && (phaseKey !== task.lastPhaseKey || harnessMoved)) {
       task.lastPhaseKey = phaseKey;
       task.harnessAt = Date.now();
       try {
-        const dRes = await api.taskDetail(id);
-        if (dRes && dRes.data && task.id === id) {
-          renderPhases(dRes.data.harness ? [] : dRes.data.phases);
-          renderHarness(dRes.data.harness, t);
-          if (task.general) renderTaskOutput(generalNote(dRes.data), t);
+        const sRes = await api.taskState(id);
+        if (sRes && sRes.data && task.id === id) {
+          renderPhases(sRes.data.harness ? [] : (sRes.data.phases || []));
+          renderHarness(sRes.data.harness, t);
+          if (task.general && sRes.data.generalReply != null) renderTaskOutput(sRes.data.generalReply, t);
         }
       } catch (e) { /* ignore */ }
     }
@@ -1439,7 +1740,7 @@ tel.steerForm.addEventListener("submit", async e => {
   try {
     // Attachments go to Files first (under this task); the message then carries their ids.
     const fileIds = taskImages.count() ? await taskImages.upload({ task: task.id }) : [];
-    res = await api.taskMessage(task.id, text, [], fileIds);
+    res = await api.taskMessage(task.id, text, [], fileIds, askedQuestionId());
   } catch (err) { showToast(err.message || L("tasks.steerFailed"), true); return; }
   if (!res || !res.ok) {
     const body = res && await res.json().catch(() => null);
@@ -1451,17 +1752,24 @@ tel.steerForm.addEventListener("submit", async e => {
   tel.steerInput.value = "";
   autoGrowSteer();
   taskImages.clear();
+  // The reply was the answer: stop offering the fixed pair of buttons, whatever was typed.
+  tel.confirmBar.hidden = true;
+  tel.steerForm.classList.remove("has-confirm");
+  task.question = null;
   setTaskTab("run");
   appendStreamItem({ kind: "cmd", payload: text, images: urls, files: names });
   startTaskPolling();
 });
 tel.steerInput.addEventListener("keydown", e => {
-  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); tel.steerForm.requestSubmit(); }
+  // Enter is a newline; sending takes Ctrl+Enter (Windows/Linux) or ⌘+Enter (macOS), so a multi-line
+  // instruction or an accidental Enter never sends half a sentence.
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); tel.steerForm.requestSubmit(); }
 });
 tel.steerInput.addEventListener("input", autoGrowSteer);
 function autoGrowSteer() {
   tel.steerInput.style.height = "auto";
   tel.steerInput.style.height = Math.min(tel.steerInput.scrollHeight, 160) + "px";
+  syncConfirmBar();
 }
 
 tel.back.addEventListener("click", async () => {
@@ -1480,11 +1788,40 @@ tel.back.addEventListener("click", async () => {
 });
 tel.pagerPrev.addEventListener("click", () => { taskPage = Math.max(1, taskPage - 1); loadTasks(); });
 tel.pagerNext.addEventListener("click", () => { taskPage += 1; loadTasks(); });
-tel.stopBtn.addEventListener("click", async () => { if (task.id) { try { await api.stopTask(task.id); } catch (e) { /* ignore */ } } });
+tel.resumeBtn.addEventListener("click", async () => {
+  if (!task.id) return;
+  if (!await confirmTaskAction(task, "resume")) return;
+  tel.resumeBtn.disabled = true;
+  try {
+    await api.resumeTask(task.id);
+    await openTask(task.id);
+    showToast(L("tasks.resumeSuccess"), false);
+  } catch (e) { showToast(L("tasks.resumeFailed", { reason: e.message }), true); }
+  tel.resumeBtn.disabled = false;
+});
+tel.exportBtn.addEventListener("click", () => {
+  if (!task.id) return;
+  exportTask(task);
+});
+tel.stopBtn.addEventListener("click", async () => {
+  if (!task.id) return;
+  if (!await confirmTaskAction(task, "stop")) return;
+  try {
+    await api.stopTask(task.id).then(kbJson);
+    showToast(L("tasks.stopSuccess"), false);
+    await openTask(task.id);
+  } catch (e) { showToast(L("tasks.stopFailed", { reason: e.message }), true); }
+});
 tel.deleteBtn.addEventListener("click", async () => {
-  if (!task.id || !window.confirm(L("tasks.deleteConfirm2"))) return;
+  if (!task.id || !await confirmTaskAction(task, "delete")) return;
   const id = task.id;
-  try { await api.deleteTask(id); } catch (e) { /* ignore */ }
+  try {
+    await api.deleteTask(id);
+    showToast(L("tasks.deleteSuccess"), false);
+  } catch (e) {
+    showToast(L("tasks.deleteFailed", { reason: e.message }), true);
+    return;
+  }
   showTaskList();
   await loadTasks();
 });
@@ -1555,7 +1892,7 @@ function renderRelationLine(r) {
 function renderSubtasks(t, r) {
   const subs = r.subtasks || [];
   tel.subtasksTab.textContent = L("tasks.tabSubtasks", { n: subs.length });
-  if (t.flow !== "complex") return;
+  if (!t.splits) return;
   const finished = subs.filter(s => ["done", "error", "stopped"].includes(s.status)).length;
   const spent = subs.reduce((n, s) => n + Number(s.spend || 0), 0);
   tel.subtasksSum.textContent = subs.length
@@ -1666,6 +2003,8 @@ const tflEl = {
   name: document.getElementById("taskFollowName"),
   brief: document.getElementById("taskFollowBrief"),
   complex: document.getElementById("taskFollowComplex"),
+  runOnWrap: document.getElementById("taskFollowRunOnWrap"),
+  runOn: document.getElementById("taskFollowRunOn"),
   error: document.getElementById("taskFollowError"),
   submit: document.getElementById("taskFollowSubmit"),
 };
@@ -1676,8 +2015,16 @@ tel.followBtn.addEventListener("click", () => {
   tflEl.hint.textContent = L("tasks.followUpHintFor", { name: t.title });
   tflEl.name.value = L("tasks.followUpDefaultName", { name: t.title });
   tflEl.brief.value = "";
+  // Offered when a plugin brings a kind that splits its work (complex tasks), named as it names it.
+  const split = pluginKinds.find(p => p.splits);
   tflEl.complex.checked = false;
+  tflEl.complex.closest("label").hidden = !split;
+  if (split) tflEl.complex.closest("label").querySelector("span").textContent = L("tasks.followUpSplit", { name: split.label });
   tflEl.error.hidden = true;
+  // Where it runs: offered once the company lets employees connect their own computers.
+  tflEl.runOn.value = "";
+  tflEl.runOnWrap.hidden = true;
+  fetch("/api/v1/my-computers").then(kbJson).then(d => { tflEl.runOnWrap.hidden = !(d && d.allowed); }).catch(() => {});
   tflEl.modal.hidden = false;
   tflEl.brief.focus();
 });
@@ -1690,7 +2037,8 @@ tflEl.form.addEventListener("submit", async e => {
   tflEl.error.hidden = true;
   try {
     const created = await api.createTask({ title: tflEl.name.value.trim(), brief: tflEl.brief.value.trim(),
-      kind: tflEl.complex.checked ? "complex" : "general", continuesFrom: from.id });
+      kind: tflEl.complex.checked ? (pluginKinds.find(p => p.splits) || {}).kind || "general" : "general", continuesFrom: from.id,
+      runOn: tflEl.runOn.value || null });
     tflEl.modal.hidden = true;
     openTask(created.id);
   } catch (err) {

@@ -1,7 +1,6 @@
 package com.superagent.task;
 
 import com.superagent.runtime.cli.CliProcesses;
-import com.superagent.task.harness.coding.MergeGuard;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -26,13 +25,16 @@ class TaskShutdown implements SmartLifecycle {
     private final TaskService tasks;
     private final TaskScheduler scheduler;
     private final Duration timeout;
+    private final java.util.List<com.superagent.plugin.api.TaskHarness> flows;
     private volatile boolean running;
 
     TaskShutdown(TaskService tasks, TaskScheduler scheduler,
-                 @Value("${superagent.task.shutdown.timeout:120s}") Duration timeout) {
+                 @Value("${superagent.task.shutdown.timeout:120s}") Duration timeout,
+                 java.util.List<com.superagent.plugin.api.TaskHarness> flows) {
         this.tasks = tasks;
         this.scheduler = scheduler;
         this.timeout = timeout;
+        this.flows = flows;
     }
 
     @Override
@@ -47,10 +49,13 @@ class TaskShutdown implements SmartLifecycle {
             scheduler.stop();
         }
         tasks.beginShutdown();
+        // A turn running on a Worker goes on there and is taken back after the restart: nothing to wait for or end.
+        tasks.leaveOnWorkers();
         long deadline = System.nanoTime() + timeout.toNanos();
         try {
             boolean idle = tasks.awaitIdle(timeout);
-            boolean merged = MergeGuard.awaitIdle(remaining(deadline));
+            // Work a flow must not leave half done (a coding task's merge), each with what is left of the time.
+            boolean merged = flows.stream().allMatch(f -> f.awaitIdle(remaining(deadline).toMillis()));
             if (idle && merged) {
                 log.info("shutdown: every running task turn finished");
                 return;

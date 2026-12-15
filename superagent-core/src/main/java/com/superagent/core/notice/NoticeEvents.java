@@ -9,6 +9,14 @@ public final class NoticeEvents {
     private NoticeEvents() {
     }
 
+    /** {@code owner} has used {@code percent} (50, 80, 90, 100) of this month's quota: {@code used} of {@code limit} USD. */
+    public record QuotaReached(String owner, int percent, double used, double limit, java.time.LocalDate resetsOn) {
+    }
+
+    /** A channel's connection has failed and stayed down: administrators should look before messages are missed. */
+    public record ChannelUnhealthy(String channel, String reason) {
+    }
+
     /**
      * A task changed status. {@code agentId} is set when an agent created it (only at creation);
      * {@code status} is the lower-case task status; {@code result} is the agent's final reply when it finished.
@@ -47,6 +55,14 @@ public final class NoticeEvents {
                                    String due, String source, String status, String taskId) {
     }
 
+    /**
+     * A requirement started or stopped waiting on a person ({@code needs}: approve / confirm_done / stuck, null when
+     * nothing waits any more). Goes to its owner's to-do page.
+     */
+    public record RequirementNeedsYou(String owner, String projectId, String key, String label, String title,
+                                      String needs, String note) {
+    }
+
     /** {@code username} was invited to collaborate on someone else's agent. */
     public record AgentShared(String agentId, String agentName, String username, String byName) {
     }
@@ -62,8 +78,19 @@ public final class NoticeEvents {
     public record NoticeIgnored(String owner, String linkType, String linkId) {
     }
 
+    /**
+     * The company's external requirement source needs an administrator: a tool it relied on is gone or changed shape,
+     * or it answered a call with an argument error. Goes to every administrator, once per reason.
+     */
+    public record RequirementSourceNeedsReview(String reason) {
+    }
+
     /** SuperAgent confirmed something for {@code owner}; {@code revoked}: the owner took it back. */
     public record ProxyConfirmed(String recordId, String owner, String type, String objectType, String objectId, String reason,
                                  boolean revocable, boolean revoked) {
+    }
+
+    /** SuperAgent could not confirm something for {@code owner} and handed it back to them. */
+    public record ProxyRefer(String owner, String type, String objectType, String objectId, String reason) {
     }
 }

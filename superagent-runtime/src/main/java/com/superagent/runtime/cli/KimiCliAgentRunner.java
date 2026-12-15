@@ -6,13 +6,14 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.superagent.core.chat.AgentEventType;
 import com.superagent.core.chat.AgentRunRequest;
 import com.superagent.core.chat.AgentType;
+import com.superagent.core.process.StagedFile;
+import com.superagent.core.workspace.WorkspaceFiles;
+import com.superagent.core.workspace.WorkspaceRef;
+import com.superagent.runtime.workspace.Workspaces;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -32,8 +33,33 @@ public class KimiCliAgentRunner extends JsonLineCliRunner {
         super(command, timeoutSeconds);
     }
 
-    private static Path home(AgentRunRequest request) {
-        return Path.of(request.workspaceDir(), ".superagent", "kimi-home", request.sessionId()).toAbsolutePath().normalize();
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setAcpSessions(@Value("${superagent.agent.kimi.acp.enabled:true}") boolean enabled,
+                        @Value("${superagent.agent.kimi.acp.idle-minutes:10}") long idleMinutes,
+                        @Value("${superagent.agent.kimi.acp.max:20}") int max,
+                        org.springframework.beans.factory.ObjectProvider<com.superagent.runtime.mcp.McpGrants> grants) {
+        keepOverAcp(enabled, new KimiProfile(this), grants.getIfAvailable(), idleMinutes, max);
+    }
+
+    /** How the pool speaks to {@code kimi acp}: its own home and config (staged as for a turn), model from the config. */
+    static final class KimiProfile extends CliAcpProfile {
+        KimiProfile(KimiCliAgentRunner runner) {
+            super(runner);
+        }
+
+        @Override
+        public String label() {
+            return "kimi";
+        }
+
+        @Override
+        List<String> command(AgentRunRequest request) {
+            return List.of(runner.command(), "acp");
+        }
+    }
+
+    private static String home(AgentRunRequest request) {
+        return sessionState(request, "kimi-home"); // its config holds the key: not in the workspace
     }
 
     @Override
@@ -57,12 +83,8 @@ public class KimiCliAgentRunner extends JsonLineCliRunner {
     }
 
     @Override
-    protected List<String> buildCommand(AgentRunRequest request, String resumeId, List<Path> cleanup) throws IOException {
-        Path home = home(request);
-        Files.createDirectories(home);
-        cleanup.add(home.resolve("config.toml"));
-        cleanup.add(home.resolve("mcp.json"));
-        writeHome(request, home);
+    protected List<String> buildCommand(AgentRunRequest request, String resumeId, List<StagedFile> staged) throws IOException {
+        stageHome(request, staged);
         List<String> cmd = new ArrayList<>(List.of(command(), "-p", prompt(request, resumeId), "--output-format", "stream-json"));
         if (resumeId != null) {
             cmd.addAll(List.of("-S", resumeId));
@@ -75,9 +97,12 @@ public class KimiCliAgentRunner extends JsonLineCliRunner {
         return null; // -p
     }
 
-    private void writeHome(AgentRunRequest request, Path home) throws IOException {
-        Files.createDirectories(home);
-        writePrivate(home.resolve("config.toml"), config(request.model(), request.credential().baseUrl(), request.credential().apiKey()));
+    /** Its config holds the key (one of the listed exceptions to keys only in the environment): private, removed with the run. */
+    @Override
+    protected void stageHome(AgentRunRequest request, List<StagedFile> staged) throws IOException {
+        String home = home(request);
+        staged.add(StagedFile.text(home + "/config.toml",
+                config(request.model(), request.credential().baseUrl(), request.credential().apiKey())));
         List<CodexCliAgentRunner.McpServer> servers = CodexCliAgentRunner.mcpServers(request);
         ObjectNode root = JSON.createObjectNode();
         ObjectNode all = root.putObject("mcpServers");
@@ -88,7 +113,7 @@ public class KimiCliAgentRunner extends JsonLineCliRunner {
                 server.putObject("headers").put("Authorization", "Bearer " + s.token());
             }
         }
-        writePrivate(home.resolve("mcp.json"), root.toString());
+        staged.add(StagedFile.text(home + "/mcp.json", root.toString()));
     }
 
     static String config(String model, String baseUrl, String apiKey) throws IOException {
@@ -101,18 +126,9 @@ public class KimiCliAgentRunner extends JsonLineCliRunner {
                 + "model = " + JSON.writeValueAsString(model) + "\nmax_context_size = " + MAX_CONTEXT + "\n";
     }
 
-    private static void writePrivate(Path file, String content) throws IOException {
-        Files.writeString(file, content);
-        try {
-            Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rw-------"));
-        } catch (UnsupportedOperationException ignored) {
-            // not a POSIX filesystem
-        }
-    }
-
     @Override
     protected Map<String, String> environment(AgentRunRequest request) {
-        return Map.of("KIMI_CODE_HOME", home(request).toString());
+        return Map.of("KIMI_CODE_HOME", home(request));
     }
 
     @Override
@@ -128,54 +144,67 @@ public class KimiCliAgentRunner extends JsonLineCliRunner {
 
     @Override
     protected Object beforeRun(AgentRunRequest request) {
-        return wireSizes(home(request));
+        WorkspaceRef home = sessionStateRef(request, "kimi-home");
+        return home == null ? null : wireSizes(Workspaces.files(), home);
     }
 
     @Override
     @SuppressWarnings("unchecked")
     protected List<com.superagent.core.usage.TokenUsage> loggedTokens(AgentRunRequest request, Object before) {
         String session = sessionOf(request);
-        if (session == null || !(before instanceof Map<?, ?> sizes)) {
+        WorkspaceRef home = sessionStateRef(request, "kimi-home");
+        if (session == null || home == null || !(before instanceof Map<?, ?> sizes)) {
             return List.of();
         }
-        return List.of(appendedUsage(home(request), session, (Map<Path, Long>) sizes, modelOf(request)));
+        return List.of(appendedUsage(Workspaces.files(), home, session, (Map<String, Long>) sizes, modelOf(request)));
     }
 
-    static Map<Path, Long> wireSizes(Path home) {
-        Map<Path, Long> sizes = new java.util.HashMap<>();
-        if (!Files.isDirectory(home)) {
-            return sizes;
-        }
-        try (var walk = Files.walk(home)) {
-            walk.filter(p -> p.getFileName().toString().equals("wire.jsonl")).forEach(p -> {
-                try {
-                    sizes.put(p, Files.size(p));
-                } catch (IOException ignored) {
-                    // gone meanwhile
-                }
-            });
-        } catch (IOException ignored) {
+    /** Every {@code wire.jsonl} under its home (relative path) with its size: where the run's usage gets appended. */
+    static Map<String, Long> wireSizes(WorkspaceFiles files, WorkspaceRef home) {
+        Map<String, Long> sizes = new java.util.HashMap<>();
+        try {
+            collectWires(files, home, "", sizes, 0);
+        } catch (IOException | IllegalArgumentException ignored) {
             // nothing readable: nothing to count
         }
         return sizes;
     }
 
-    static com.superagent.core.usage.TokenUsage appendedUsage(Path home, String session, Map<Path, Long> before, String model) {
+    private static void collectWires(WorkspaceFiles files, WorkspaceRef home, String dir, Map<String, Long> out, int depth)
+            throws IOException {
+        if (depth > 8) {
+            return;
+        }
+        for (String name : files.list(home, dir)) {
+            String path = dir.isEmpty() ? name : dir + "/" + name;
+            var entry = files.stat(home, path);
+            if (entry.isEmpty()) {
+                continue;
+            }
+            if (entry.get().directory()) {
+                collectWires(files, home, path, out, depth + 1);
+            } else if (name.equals("wire.jsonl")) {
+                out.put(path, entry.get().size());
+            }
+        }
+    }
+
+    static com.superagent.core.usage.TokenUsage appendedUsage(WorkspaceFiles files, WorkspaceRef home, String session,
+                                                             Map<String, Long> before, String model) {
         long[] t = new long[4]; // input (not cached), cache read, cache write, output
-        wireSizes(home).forEach((file, size) -> {
-            if (!file.toString().contains(session)) {
-                return;
-            }
+        wireSizes(files, home).forEach((file, size) -> {
             long from = before.getOrDefault(file, 0L);
-            if (size <= from) {
+            if (!file.contains(session) || size <= from) {
                 return;
             }
-            try (var in = Files.newInputStream(file)) {
-                in.skipNBytes(from);
-                for (String line : new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8).split("\n")) {
+            try {
+                byte[] all = files.read(home, file);
+                String added = new String(all, (int) Math.min(from, all.length), (int) Math.max(0, all.length - from),
+                        java.nio.charset.StandardCharsets.UTF_8);
+                for (String line : added.split("\n")) {
                     addMessageUsage(line, t);
                 }
-            } catch (IOException ignored) {
+            } catch (IOException | IllegalArgumentException ignored) {
                 // unreadable: counted as nothing rather than failing the run
             }
         });

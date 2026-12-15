@@ -5,7 +5,6 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.springframework.stereotype.Component;
 
-import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -14,13 +13,9 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.time.Duration;
-import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.TimeUnit;
 import com.superagent.core.chat.RunCredential;
 import com.superagent.core.settings.SystemSettingStore;
 
@@ -56,9 +51,22 @@ public class ProviderInferenceProbe {
     public static final String SYSTEM_USER = "system";
     public static final String SOURCE_MODEL_CHECK = "model_check";
     public static final String SOURCE_KEY_CHECK = "key_check";
+    /** Set to {@code chat} when the endpoint serves gpt models only over Chat Completions (no Responses API). */
+    public static final String WIRE_API_CHAT = "codex.wire-api";
+    /** The CLIs whose availability is checked over HTTP: the probe never starts a CLI (that costs tokens and a machine). */
+    public static final java.util.Set<String> API_CHECKABLE = java.util.Set.of(
+            "claude", "codex", "deepseek", "glm", "kimi", "qwen", "grok");
+
+    /** Checking it would need the CLI started, which the platform does not do: the entry stays unknown, with a reason. */
+    public static class NotCheckableException extends IOException {
+        public NotCheckableException(String message) {
+            super(message);
+        }
+    }
 
     /** Looked up when a check is booked: the recorder needs prices, which need the providers this probe serves. */
     private org.springframework.beans.factory.ObjectProvider<com.superagent.core.usage.UsageRecorder> usage; // null in tests
+    private ManagedRunFactory managedRuns; // null in tests / unmanaged
 
     public ProviderInferenceProbe(ProviderProbe probe) {
         this.probe = probe;
@@ -67,6 +75,21 @@ public class ProviderInferenceProbe {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     void setUsageRecorder(org.springframework.beans.factory.ObjectProvider<com.superagent.core.usage.UsageRecorder> usage) {
         this.usage = usage;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setManagedRuns(ManagedRunFactory managedRuns) {
+        this.managedRuns = managedRuns;
+    }
+
+    /**
+     * #34 PR-02: CLI probes that inject a company Key into a subprocess are not yet adapted. Control-plane
+     * HTTP checks (DeepSeek chat completions, etc.) stay allowed — the Key never leaves the JVM.
+     */
+    private void refuseCliProbeIfManaged(String providerKey) throws IOException {
+        if (managedRuns != null && managedRuns.managed(providerKey)) {
+            throw new IOException("该 CLI 的进程探测尚未接入模型网关：受管试点下已禁用，健康状态保持上次结果");
+        }
     }
 
     /** What this check cost, on "system". */
@@ -137,6 +160,14 @@ public class ProviderInferenceProbe {
 
     private void check(String providerKey, String modelId, RunCredential credential, String source)
             throws IOException, InterruptedException {
+        // Availability is proven by the API alone: no CLI is started for a check (how hard, how dear, and it needs
+        // the CLI installed here). What the API can't tell stays unknown rather than turning into a CLI run.
+        if (!API_CHECKABLE.contains(providerKey)) {
+            throw new NotCheckableException("这个 CLI 只能靠命令行检查；平台只做 API 探测，不启动 CLI");
+        }
+        if (credential == null && ("claude".equals(providerKey) || "codex".equals(providerKey))) {
+            throw new NotCheckableException("没有配置 API Key；平台只做 API 探测，不启动 CLI");
+        }
         com.superagent.core.usage.TokenUsage used = switch (providerKey) {
             case "claude" -> checkClaude(modelId, credential);
             case "codex" -> checkCodex(modelId, credential);
@@ -156,10 +187,11 @@ public class ProviderInferenceProbe {
      */
     private com.superagent.core.usage.TokenUsage checkCodeBuddy(String modelId, RunCredential credential)
             throws IOException, InterruptedException {
+        refuseCliProbeIfManaged("codebuddy");
         if (credential == null) {
             throw new IOException("还没有配置 API Key");
         }
-        Path bin = probe.findBinary("codebuddy").orElseThrow(() -> new IOException("codebuddy is not installed"));
+        ProviderProbe.Cli bin = probe.require("codebuddy");
         if (modelId == null || modelId.isBlank()) {
             throw new IOException("还没有可用来测试的模型（等模型列表刷新后再检查）");
         }
@@ -176,7 +208,7 @@ public class ProviderInferenceProbe {
         if (!"public".equalsIgnoreCase(region.strip())) {
             env.put("CODEBUDDY_INTERNET_ENVIRONMENT", region.strip().toLowerCase(java.util.Locale.ROOT));
         }
-        String out = run(List.of(bin.toString(), "-p", "-y", "--output-format", "json", "--max-turns", "1",
+        String out = run(bin, List.of("-p", "-y", "--output-format", "json", "--max-turns", "1",
                 "--model", modelId, "--", PROMPT), null, env);
         JsonNode root = parseCliJsonObject(out, "codebuddy");
         if (root.path("is_error").asBoolean(false)) {
@@ -195,57 +227,48 @@ public class ProviderInferenceProbe {
     }
 
     /**
-     * Gemini CLI: one short {@code -p} turn under an isolated {@code GEMINI_CLI_HOME}. Version alone is not
-     * auth; without a model the caller must leave health as UNKNOWN.
+     * Gemini: one tiny {@code generateContent} call on the key's endpoint. The CLI used to do this, and its own
+     * prompt and tools made every check thousands of tokens for a one-word answer.
      */
     private com.superagent.core.usage.TokenUsage checkGemini(String modelId, RunCredential credential)
             throws IOException, InterruptedException {
+        refuseCliProbeIfManaged("gemini");
         if (credential == null) {
             throw new IOException("还没有配置 API Key");
         }
-        Path bin = probe.findBinary("gemini").orElseThrow(() -> new IOException("gemini is not installed"));
         if (modelId == null || modelId.isBlank()) {
             throw new IOException("还没有可用来测试的模型（等模型列表刷新后再检查）");
         }
-        java.util.Map<String, String> env = new java.util.HashMap<>();
-        env.put("GEMINI_API_KEY", credential.apiKey());
-        if (credential.baseUrl() != null && !credential.baseUrl().isBlank()) {
-            env.put("GOOGLE_GEMINI_BASE_URL", credential.baseUrl().strip());
-        }
-        Path home = Files.createTempDirectory("sa-gemini-probe-");
-        try {
-            Files.createDirectories(home.resolve(".gemini"));
-            Files.writeString(home.resolve(".gemini").resolve("settings.json"), "{\"mcpServers\":{}}");
-            env.put("GEMINI_CLI_HOME", home.toString());
-            env.put("HOME", home.toString());
-            // stream-json: same stats fields as the runner parser (not the non-stream metrics blob).
-            String out = run(List.of(bin.toString(), "-p", PROMPT, "--output-format", "stream-json",
-                    "--approval-mode", "plan", "--skip-trust", "--model", modelId), null, env);
-            JsonNode root = lastStreamEvent(out, "gemini");
-            if ("error".equals(root.path("type").asText(""))
-                    || (root.path("error").isObject() && !"result".equals(root.path("type").asText("")))) {
-                throw new IOException(tail(root.path("error").path("message")
-                        .asText(root.path("message").asText("gemini reported an error"))));
-            }
-            if ("result".equals(root.path("type").asText("")) && "error".equals(root.path("status").asText(""))) {
-                throw new IOException(tail(root.path("error").path("message").asText("gemini reported an error")));
-            }
-            if (!"result".equals(root.path("type").asText("")) || !"success".equals(root.path("status").asText(""))) {
-                throw new IOException("gemini returned no usable result");
-            }
-            JsonNode stats = root.path("stats");
-            if (stats.isObject()) {
-                long totalIn = stats.path("input_tokens").asLong(0);
-                long cached = stats.path("cached").asLong(0);
-                long output = stats.path("output_tokens").asLong(0);
-                long explicit = stats.path("input").asLong(0);
-                long in = explicit > 0 ? explicit : Math.max(0, totalIn - cached);
-                return new com.superagent.core.usage.TokenUsage(modelId, in, cached, 0, 0, output, 0, null);
-            }
-            return new com.superagent.core.usage.TokenUsage(modelId, 0, 0, 0, 0, 0, 0, null);
-        } finally {
-            deleteTree(home);
-        }
+        String base = credential.baseUrl() == null || credential.baseUrl().isBlank() ? GEMINI_API
+                : credential.baseUrl().strip().replaceAll("/+$", "");
+        String model = modelId.startsWith("models/") ? modelId.substring("models/".length()) : modelId;
+        ObjectNode body = mapper.createObjectNode();
+        body.putArray("contents").addObject().putArray("parts").addObject().put("text", PROMPT);
+        body.putObject("generationConfig").put("maxOutputTokens", 16);
+        HttpResponse<String> resp = sendInference(base, HttpRequest.newBuilder(URI.create(base + "/v1beta/models/"
+                        + java.net.URLEncoder.encode(model, StandardCharsets.UTF_8) + ":generateContent"))
+                .timeout(Duration.ofSeconds(60)).header("content-type", "application/json")
+                .header("x-goog-api-key", credential.apiKey())
+                .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(body))));
+        JsonNode u = mapper.readTree(resp.body()).path("usageMetadata");
+        long cached = u.path("cachedContentTokenCount").asLong(0);
+        return new com.superagent.core.usage.TokenUsage(modelId, Math.max(0, u.path("promptTokenCount").asLong(0) - cached),
+                cached, 0, 0, u.path("candidatesTokenCount").asLong(0), u.path("thoughtsTokenCount").asLong(0), null);
+    }
+
+    static final String GEMINI_API = "https://generativelanguage.googleapis.com";
+
+    /**
+     * Whether checking this CLI's models runs the CLI itself (its whole system prompt and tools, tens of thousands
+     * of tokens) rather than one tiny API call: those are checked far less often.
+     */
+    public static boolean checksThroughCli(String providerKey, RunCredential credential) {
+        return switch (providerKey) {
+            case "codex" -> credential == null;
+            case "claude" -> ApiAccess.anthropic(credential).isEmpty();
+            case "codebuddy", "minimax" -> true;
+            default -> false;
+        };
     }
 
     /**
@@ -254,28 +277,31 @@ public class ProviderInferenceProbe {
      */
     private com.superagent.core.usage.TokenUsage checkMinimax(String modelId, RunCredential credential)
             throws IOException, InterruptedException {
+        refuseCliProbeIfManaged("minimax");
         if (credential == null) {
             throw new IOException("还没有配置 API Key");
         }
-        Path bin = probe.findBinary("mcode").orElseThrow(() -> new IOException("mcode is not installed"));
+        ProviderProbe.Cli bin = probe.require("mcode");
         if (modelId == null || modelId.isBlank()) {
             throw new IOException("还没有可用来测试的模型（等模型列表刷新后再检查）");
         }
-        Path data = Files.createTempDirectory("sa-mcode-probe-");
-        try {
+        {
+            // Its own data dir in the run's directory on the machine that runs it, gone when the check ends.
+            String data = com.superagent.core.process.Placeholders.run("mcode");
             String model = modelId.contains("/") ? modelId : "minimax/" + modelId;
-            Files.writeString(data.resolve("config.yaml"),
-                    "logLevel: info\ndefaultModel: \"" + model + "\"\nminimax_api:\n  apiKey: \""
-                            + credential.apiKey().replace("\"", "\\\"") + "\"\nminimaxModelSource: minimax_api_key\n");
-            Files.writeString(data.resolve("mcp.json"), "{\"mcpServers\":{}}");
+            List<com.superagent.core.process.StagedFile> files = List.of(
+                    new com.superagent.core.process.StagedFile(data + "/config.yaml", ("logLevel: info\ndefaultModel: \"" + model
+                            + "\"\nminimax_api:\n  apiKey: \"" + credential.apiKey().replace("\"", "\\\"")
+                            + "\"\nminimaxModelSource: minimax_api_key\n").getBytes(StandardCharsets.UTF_8)),
+                    new com.superagent.core.process.StagedFile(data + "/mcp.json", "{\"mcpServers\":{}}".getBytes(StandardCharsets.UTF_8)));
             java.util.Map<String, String> env = new java.util.HashMap<>();
-            env.put("MINIMAX_DATA_DIR", data.toString());
+            env.put("MINIMAX_DATA_DIR", data);
             env.put("MCODE_PROVIDER_API_KEY", credential.apiKey());
             if (credential.baseUrl() != null && !credential.baseUrl().isBlank()) {
                 env.put("MCODE_API_BASE_URL", credential.baseUrl().strip());
             }
-            String out = run(List.of(bin.toString(), "exec", "--output-format", "stream-json",
-                    "--permission", "off", "--max-steps", "1", "--model", model, PROMPT), null, env);
+            String out = run(bin, List.of("exec", "--output-format", "stream-json",
+                    "--permission", "off", "--max-steps", "1", "--model", model, PROMPT), null, env, false, files);
             long in = 0, cached = 0, outTokens = 0;
             boolean completed = false;
             for (String line : out.split("\\R")) {
@@ -307,8 +333,6 @@ public class ProviderInferenceProbe {
             }
             return new com.superagent.core.usage.TokenUsage(modelId, Math.max(0, in - cached), cached, 0, 0, outTokens,
                     0, null);
-        } finally {
-            deleteTree(data);
         }
     }
 
@@ -399,13 +423,14 @@ public class ProviderInferenceProbe {
      */
     private com.superagent.core.usage.TokenUsage checkQoder(String modelId, RunCredential credential)
             throws IOException, InterruptedException {
+        refuseCliProbeIfManaged("qoder");
         if (credential == null) {
             throw new IOException("还没有配置 API Key");
         }
-        Path bin = probe.findBinary("qoderclicn").orElseThrow(() -> new IOException("qoderclicn is not installed"));
+        ProviderProbe.Cli bin = probe.require("qoderclicn");
         String out;
         try {
-            out = run(List.of(bin.toString(), "--list-models"), null, ProviderModelFetcher.qoderEnv(credential));
+            out = run(bin, List.of("--list-models"), null, ProviderModelFetcher.qoderEnv(credential));
         } catch (IOException e) {
             throw ProviderModelFetcher.qoderFailure(e);
         }
@@ -533,8 +558,9 @@ public class ProviderInferenceProbe {
     }
 
     private com.superagent.core.usage.TokenUsage checkClaudeCli(String modelId) throws IOException, InterruptedException {
-        Path claude = probe.findBinary("claude").orElseThrow(() -> new IOException("claude is not installed"));
-        String out = run(List.of(claude.toString(), "-p", "--output-format", "json", "--max-turns", "1",
+        refuseCliProbeIfManaged("claude");
+        ProviderProbe.Cli claude = probe.require("claude");
+        String out = run(claude, List.of("-p", "--output-format", "json", "--max-turns", "1",
                 "--model", modelId, "--", PROMPT), null);
         JsonNode root = mapper.readTree(out);
         if (root.path("is_error").asBoolean(false)) {
@@ -573,11 +599,11 @@ public class ProviderInferenceProbe {
             return new com.superagent.core.usage.TokenUsage(modelId, Math.max(0, u.path("input_tokens").asLong(0) - cached), cached,
                     0, 0, u.path("output_tokens").asLong(0), u.path("output_tokens_details").path("reasoning_tokens").asLong(0), null);
         }
-        Path codex = probe.findBinary("codex").orElseThrow(() -> new IOException("codex is not installed"));
+        refuseCliProbeIfManaged("codex");
+        ProviderProbe.Cli codex = probe.require("codex");
         // Read-only sandbox, prompt on stdin: the probe can't touch anything even if the model tried.
-        List<String> argv = new java.util.ArrayList<>(List.of(codex.toString(), "exec", "--json", "--skip-git-repo-check",
-                "-s", "read-only", "-m", modelId, "-"));
-        String out = run(argv, PROMPT, java.util.Map.of(), true);
+        String out = run(codex, List.of("exec", "--json", "--skip-git-repo-check", "-s", "read-only", "-m", modelId, "-"),
+                PROMPT, java.util.Map.of(), true, List.of());
         long in = 0, cached = 0, outTokens = 0, reasoning = 0;
         for (String line : out.split("\\R")) {
             if (line.contains("turn.completed")) {
@@ -591,49 +617,65 @@ public class ProviderInferenceProbe {
         return new com.superagent.core.usage.TokenUsage(modelId, Math.max(0, in - cached), cached, 0, 0, outTokens, reasoning, null);
     }
 
+    /** One tiny Chat Completions request: the only protocol some gateways serve their gpt models over. */
+    private com.superagent.core.usage.TokenUsage checkCodexChat(ApiAccess access, String modelId)
+            throws IOException, InterruptedException {
+        ObjectNode body = mapper.createObjectNode();
+        body.put("model", modelId);
+        body.put("max_tokens", 8);
+        body.putArray("messages").addObject().put("role", "user").put("content", PROMPT);
+        HttpResponse<String> resp = sendInference(access.base(), access.authorizeBearer(
+                HttpRequest.newBuilder(URI.create(access.base() + "/chat/completions"))
+                        .timeout(Duration.ofSeconds(60)).header("content-type", "application/json")
+                        .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(body)))));
+        JsonNode u = mapper.readTree(resp.body()).path("usage");
+        long cached = u.path("prompt_tokens_details").path("cached_tokens").asLong(0);
+        return new com.superagent.core.usage.TokenUsage(modelId,
+                Math.max(0, u.path("prompt_tokens").asLong(0) - cached), cached, 0, 0,
+                u.path("completion_tokens").asLong(0),
+                u.path("completion_tokens_details").path("reasoning_tokens").asLong(0), null);
+    }
+
     // --- helpers ---
 
-    private String run(List<String> argv, String stdin) throws IOException, InterruptedException {
-        return run(argv, stdin, java.util.Map.of());
+    private String run(ProviderProbe.Cli cli, List<String> args, String stdin) throws IOException, InterruptedException {
+        return run(cli, args, stdin, java.util.Map.of());
     }
 
-    /** Runs argv (no shell) in a scratch dir; non-zero exit or timeout is a failed check. */
-    private String run(List<String> argv, String stdin, java.util.Map<String, String> extraEnv)
+    private String run(ProviderProbe.Cli cli, List<String> args, String stdin, java.util.Map<String, String> extraEnv)
             throws IOException, InterruptedException {
-        return run(argv, stdin, extraEnv, false);
+        return run(cli, args, stdin, extraEnv, false, List.of());
     }
 
-    private String run(List<String> argv, String stdin, java.util.Map<String, String> extraEnv, boolean codexLogin)
+    /**
+     * Runs {@code cli} (no shell) on its machine, in a scratch dir of its own there, with {@code files} staged;
+     * non-zero exit or timeout is a failed check.
+     */
+    private String run(ProviderProbe.Cli cli, List<String> args, String stdin, java.util.Map<String, String> extraEnv,
+                       boolean codexLogin, List<com.superagent.core.process.StagedFile> files)
             throws IOException, InterruptedException {
-        Path dir = Files.createTempDirectory("sa-infer-");
-        try {
-            ProcessBuilder pb = new ProcessBuilder(argv).directory(dir.toFile()).redirectErrorStream(true);
-            pb.environment().put("PATH", String.join(File.pathSeparator, probe.searchPath()));
-            pb.environment().putAll(extraEnv);
-            if (codexLogin) {
-                pb.environment().remove("CODEX_API_KEY");
-                pb.environment().remove("OPENAI_API_KEY");
-            }
-            Process p = pb.start();
-            try (OutputStream in = p.getOutputStream()) {
-                if (stdin != null) {
-                    in.write(stdin.getBytes(StandardCharsets.UTF_8));
-                }
-            }
-            CompletableFuture<String> output = CompletableFuture.supplyAsync(() -> readAll(p.getInputStream()));
-            if (!p.waitFor(CLI_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-                p.destroyForcibly();
-                throw new IOException("timed out after " + CLI_TIMEOUT_SECONDS + "s");
-            }
-            String out = output.join();
-            if (p.exitValue() != 0) {
-                String detail = cliFailure(p.exitValue(), out);
-                throw unreachable(out) ? new ProbeUnreachableException(detail) : new IOException(detail);
-            }
-            return out;
-        } finally {
-            deleteTree(dir);
+        com.superagent.core.process.LaunchSpec spec = probe.spec(cli, args).stderr(com.superagent.core.process.LaunchSpec.Output.MERGE)
+                .env(extraEnv).unsetEnv(codexLogin ? List.of("CODEX_API_KEY", "OPENAI_API_KEY") : List.of());
+        for (com.superagent.core.process.StagedFile f : files) {
+            spec = spec.stage(f);
         }
+        com.superagent.core.process.LaunchedProcess p = com.superagent.runtime.process.Processes.launcher().launch(spec);
+        try (OutputStream in = p.stdin()) {
+            if (stdin != null) {
+                in.write(stdin.getBytes(StandardCharsets.UTF_8));
+            }
+        }
+        CompletableFuture<String> output = CompletableFuture.supplyAsync(() -> readAll(p.stdout()));
+        if (!p.waitFor(java.time.Duration.ofSeconds(CLI_TIMEOUT_SECONDS))) {
+            p.kill();
+            throw new IOException("timed out after " + CLI_TIMEOUT_SECONDS + "s");
+        }
+        String out = output.join();
+        if (p.exitCode() != 0) {
+            String detail = cliFailure(p.exitCode(), out);
+            throw unreachable(out) ? new ProbeUnreachableException(detail) : new IOException(detail);
+        }
+        return out;
     }
 
     /**
@@ -688,15 +730,6 @@ public class ProviderInferenceProbe {
 
     static boolean unreachable(String out) {
         return out != null && UNREACHABLE.stream().anyMatch(out::contains);
-    }
-
-    /** Best-effort cleanup of the scratch dir; a leftover temp dir isn't worth failing the check over. */
-    private static void deleteTree(Path dir) {
-        try (var paths = Files.walk(dir)) {
-            paths.sorted(Comparator.reverseOrder()).forEach(path -> path.toFile().delete());
-        } catch (IOException ignored) {
-            // the OS temp cleaner gets it
-        }
     }
 
     /** What an HTTP failure most likely means, in words an administrator can act on. */

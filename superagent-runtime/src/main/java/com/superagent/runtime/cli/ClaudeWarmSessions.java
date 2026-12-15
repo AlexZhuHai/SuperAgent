@@ -7,6 +7,7 @@ import com.superagent.core.chat.AgentEventSink;
 import com.superagent.core.chat.AgentEventType;
 import com.superagent.core.chat.AgentRunRequest;
 import com.superagent.core.chat.Cancellation;
+import com.superagent.core.process.StagedFile;
 import com.superagent.runtime.mcp.McpGrants;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -16,7 +17,6 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
@@ -81,9 +81,10 @@ final class ClaudeWarmSessions {
         synchronized (idleBySession) {
             kept = idleBySession.remove(request.sessionId());
         }
-        if (kept != null && (!kept.alive() || !kept.fingerprint.equals(fingerprint))) {
-            log.info("session {}: kept claude {} is stale (it exited, or the run changed); starting another",
-                    request.sessionId(), kept.pid());
+        String stale = kept == null ? null : stale(kept.alive(), kept.fingerprint, kept.instructions, fingerprint, request);
+        if (stale != null) {
+            log.info("session {}: kept claude {} can't take this turn ({}); starting another",
+                    request.sessionId(), kept.pid(), stale);
             kept.close();
             kept = null;
         }
@@ -117,8 +118,44 @@ final class ClaudeWarmSessions {
             all = new ArrayList<>(idleBySession.values());
             idleBySession.clear();
         }
-        all.forEach(Kept::close);
         timer.shutdownNow();
+        long started = System.nanoTime();
+        if (all.isEmpty()) {
+            log.info("shutdown: claude kept sessions: none (0 ms)");
+            return;
+        }
+        log.info("shutdown: closing {} claude kept session(s)", all.size());
+        // Close independent sessions together, with a shared deadline so a stuck process cannot
+        // extend shutdown by the per-process timeout for every conversation.
+        var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
+        var futures = all.stream().map(kept -> executor.submit(() -> {
+            long oneStarted = System.nanoTime();
+            try {
+                kept.closeForShutdown();
+            } finally {
+                log.info("shutdown: claude session pid={} closed in {} ms", kept.pid(),
+                        java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - oneStarted));
+            }
+        })).toList();
+        executor.shutdown();
+        try {
+            if (!executor.awaitTermination(3, TimeUnit.SECONDS)) {
+                log.warn("shutdown: claude session cleanup exceeded 3000 ms; forcing remaining processes to stop");
+                for (int i = 0; i < futures.size(); i++) {
+                    if (!futures.get(i).isDone()) {
+                        all.get(i).process.kill();
+                        futures.get(i).cancel(true);
+                    }
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            all.forEach(kept -> kept.process.kill());
+        } finally {
+            executor.shutdownNow();
+            log.info("shutdown: claude kept sessions finished in {} ms",
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+        }
     }
 
     int idleCount() {
@@ -141,6 +178,25 @@ final class ClaudeWarmSessions {
         evicted.forEach(Kept::close);
     }
 
+    /** Closes the idle ones on {@code worker} (it's full: v0.4 §5); how many. */
+    int closeIdleOn(String worker) {
+        List<Kept> closing = new ArrayList<>();
+        synchronized (idleBySession) {
+            idleBySession.values().removeIf(k -> {
+                boolean on = worker.equals(k.worker);
+                if (on) {
+                    closing.add(k);
+                }
+                return on;
+            });
+        }
+        closing.forEach(Kept::close);
+        if (!closing.isEmpty()) {
+            log.info("Worker {} is full: closed {} idle kept claude", worker, closing.size());
+        }
+        return closing.size();
+    }
+
     private void closeIdle() {
         Instant cutoff = Instant.now().minus(idle);
         List<Kept> expired = new ArrayList<>();
@@ -157,30 +213,61 @@ final class ClaudeWarmSessions {
     }
 
     private Kept start(AgentRunRequest request, String fingerprint) throws IOException {
-        Path settings = ClaudeCliAgentRunner.writeRunSettings(request);
-        Path mcp = runner.writeMcpConfig(request);
-        List<String> cmd = runner.buildCommand(request, mcp, settings, true);
-        Process process;
-        try {
-            process = CliProcesses.track(runner.processFor(cmd, request).start());
-        } catch (IOException e) {
-            runner.deleteQuietly(settings);
-            runner.deleteQuietly(mcp);
-            throw e;
-        }
-        log.info("session {}: started kept claude {} ({})", request.sessionId(), process.pid(), String.join(" ", cmd));
-        return new Kept(process, fingerprint, McpGrants.tokenIn(request.mcpConfig()), settings, mcp, request.sessionId());
+        // Its settings and MCP config stay as long as the kept process does: the launcher removes them when it ends.
+        StagedFile settings = ClaudeCliAgentRunner.runSettings(request);
+        StagedFile mcp = ClaudeCliAgentRunner.mcpConfig(request);
+        List<String> cmd = runner.buildCommand(request, mcp == null ? null : mcp.path(),
+                settings == null ? null : settings.path(), true);
+        com.superagent.core.process.LaunchedProcess process = runner.launch(cmd, request, settings, mcp);
+        log.info("session {}: started kept claude {} (cwd={}, model={})", request.sessionId(), process.pid(),
+                request.workspaceDir(), request.model());
+        Kept kept = new Kept(process, fingerprint, instructions(request), McpGrants.tokenIn(request.mcpConfig()), request.sessionId());
+        com.superagent.core.workspace.WorkspaceRef ws = com.superagent.core.workspace.WorkspaceRef.of(request.workspaceDir());
+        kept.worker = ws == null || ws.isLocal() ? null : ws.worker();
+        return kept;
     }
 
     /**
      * What the CLI was started with, except what differs from turn to turn by design: the message, the memory a
      * conversation starts from, whether it's resuming, and SuperAgent's own MCP token (it stands in for each turn's).
      */
+    /**
+     * Why a kept CLI can't take this turn, or null when it can. Its instructions came with the turn it started on and
+     * stay with it, so a turn that sends none (every turn after a conversation's first) is no change; only different
+     * ones are.
+     */
+    static String stale(boolean alive, String keptFingerprint, String keptInstructions, String fingerprint,
+                        AgentRunRequest request) {
+        if (!alive) {
+            return "it exited";
+        }
+        if (!keptFingerprint.equals(fingerprint)) {
+            return "the run changed: model, tools, workspace, connectors or key";
+        }
+        String now = instructions(request);
+        return now != null && !now.equals(keptInstructions) ? "its instructions changed" : null;
+    }
+
+    /** A digest of the turn's instructions, null when it sends none. */
+    static String instructions(AgentRunRequest request) {
+        return request.systemPrompt() == null ? null : digest(request.systemPrompt());
+    }
+
+    private static String digest(String text) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
     static String fingerprint(AgentRunRequest request) {
         StringBuilder sb = new StringBuilder();
-        sb.append(request.workspaceDir()).append('\n').append(request.model()).append('\n')
-                .append(request.systemPrompt()).append('\n').append(request.allowedTools()).append('\n')
-                .append(request.skipPermissions()).append('\n').append(!request.images().isEmpty()).append('\n');
+        // Not the instructions: a conversation sends them with its first turn only (see stale).
+        sb.append(request.workspaceDir()).append('\n').append(request.model()).append('\n').append(request.effort()).append('\n')
+                .append(request.allowedTools()).append('\n')
+                .append(request.skipPermissions()).append('\n').append(!request.images().isEmpty()).append('\n')
+                .append(request.addDirs()).append('\n');
         String token = McpGrants.tokenIn(request.mcpConfig());
         String mcp = request.mcpConfig() == null ? "" : request.mcpConfig();
         sb.append(token == null ? mcp : mcp.replace(token, "")).append('\n');
@@ -188,38 +275,34 @@ final class ClaudeWarmSessions {
         if (c != null) {
             sb.append(c.baseUrl()).append('\n').append(c.bearer()).append('\n').append(c.apiKey());
         }
-        try {
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
-                    .digest(sb.toString().getBytes(StandardCharsets.UTF_8))); // never keep a key around in clear
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException(e);
-        }
+        return digest(sb.toString()); // never keep a key around in clear
     }
 
     private enum Outcome { DONE, NOTHING, BROKEN }
 
     /** One kept CLI: its process, the turn-by-turn reader of its output, and what it was started with. */
     private final class Kept {
-        private final Process process;
+        private final com.superagent.core.process.LaunchedProcess process;
         private final String fingerprint;
+        private final String instructions;
         private final String token;
-        private final Path settings;
-        private final Path mcp;
         private final BufferedReader out;
         private final OutputStream in;
         private final StringBuilder stderrTail = new StringBuilder();
         private String conversation;
         private volatile Instant lastUsed = Instant.now();
+        /** The Worker it runs on; null when not on one. */
+        private volatile String worker;
 
-        Kept(Process process, String fingerprint, String token, Path settings, Path mcp, String sessionId) {
+        Kept(com.superagent.core.process.LaunchedProcess process, String fingerprint, String instructions, String token,
+             String sessionId) {
             this.process = process;
             this.fingerprint = fingerprint;
+            this.instructions = instructions;
             this.token = token;
-            this.settings = settings;
-            this.mcp = mcp;
-            this.out = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8));
-            this.in = process.getOutputStream();
-            Thread stderr = new Thread(() -> runner.drainStderr(process.getErrorStream(), sessionId, stderrTail),
+            this.out = new BufferedReader(new InputStreamReader(process.stdout(), StandardCharsets.UTF_8));
+            this.in = process.stdin();
+            Thread stderr = new Thread(() -> runner.drainStderr(process.stderr(), sessionId, stderrTail),
                     "claude-kept-stderr-" + sessionId);
             stderr.setDaemon(true);
             stderr.start();
@@ -230,7 +313,7 @@ final class ClaudeWarmSessions {
         }
 
         boolean alive() {
-            return process.isAlive();
+            return process.alive();
         }
 
         Outcome turn(AgentRunRequest request, AgentEventSink sink, Cancellation cancellation) {
@@ -327,24 +410,25 @@ final class ClaudeWarmSessions {
         }
 
         void close() {
+            closeWithTimeout(java.time.Duration.ofSeconds(2));
+        }
+
+        void closeForShutdown() {
+            closeWithTimeout(java.time.Duration.ofMillis(500));
+        }
+
+        private void closeWithTimeout(java.time.Duration grace) {
             try {
                 in.close(); // the CLI ends when its input does
             } catch (IOException ignored) {
                 // already gone
             }
-            List<ProcessHandle> children = process.descendants().toList();
-            process.destroy();
             try {
-                if (!process.waitFor(2, TimeUnit.SECONDS)) {
-                    process.destroyForcibly();
-                }
-                children.forEach(ProcessHandle::destroyForcibly);
+                process.terminate(grace);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                process.destroyForcibly();
+                process.kill();
             }
-            runner.deleteQuietly(settings);
-            runner.deleteQuietly(mcp);
         }
     }
 

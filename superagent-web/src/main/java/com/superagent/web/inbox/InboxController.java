@@ -23,9 +23,18 @@ import java.util.Map;
 public class InboxController {
 
     private final UserInboxService inbox;
+    /** The daily overview; null only in a test that builds this controller alone. */
+    private final com.superagent.event.InboxDigestService digest;
 
-    public InboxController(UserInboxService inbox) {
+    public InboxController(UserInboxService inbox, com.superagent.event.InboxDigestService digest) {
         this.inbox = inbox;
+        this.digest = digest;
+    }
+
+    /** What a once-a-day read would say: routine messages by conversation, unhandled urgent ones, open to-dos. */
+    @GetMapping(ApiPaths.INBOX + "/digest")
+    public ApiResponse<com.superagent.api.inbox.InboxDigestDto> digest(Authentication auth) {
+        return ApiResponse.ok(digest.compose(auth.getName()));
     }
 
     @GetMapping(ApiPaths.INBOX + "/summary")
@@ -41,6 +50,17 @@ public class InboxController {
     @GetMapping(ApiPaths.INBOX + "/todos")
     public ApiResponse<List<InboxTodoDto>> todos(Authentication auth) {
         return ApiResponse.ok(inbox.todos(auth.getName()));
+    }
+
+    @PostMapping(ApiPaths.INBOX + "/todos")
+    public ApiResponse<InboxTodoDto> add(@RequestBody Map<String, String> body, Authentication auth) {
+        return ApiResponse.ok(inbox.addTodo(auth.getName(), body.get("title"), body.get("detail"), body.get("projectId")));
+    }
+
+    @PostMapping(ApiPaths.INBOX + "/todos/{id}/requirement")
+    public ApiResponse<InboxTodoDto> toRequirement(@PathVariable String id, @RequestBody Map<String, String> body,
+                                                   Authentication auth) {
+        return ApiResponse.ok(inbox.toRequirement(auth.getName(), id, body.get("projectId"), auth.getName()));
     }
 
     @PutMapping(ApiPaths.INBOX + "/todos/{id}")

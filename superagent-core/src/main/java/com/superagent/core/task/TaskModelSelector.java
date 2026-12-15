@@ -11,6 +11,11 @@ public interface TaskModelSelector {
 
     boolean enabled();
 
+    /** Runnable, enabled models open to tasks; null means this selector does not provide an allowlist. */
+    default java.util.List<ModelOption> taskModels() { return null; }
+
+    record ModelOption(String model, String cli) { }
+
     /**
      * Judges the task about to run and picks its model; never empty while enabled and some model can run (when the
      * judging fails the result says so and falls back to the default tier). Takes a while: it asks a model.
@@ -48,5 +53,22 @@ public interface TaskModelSelector {
     /** The model that checks a plain task's output: the cheapest other model (see {@link #reviewer}, CHECK). */
     default Optional<TaskModelChoice> checker(Task task, java.util.Set<String> runnableClis) {
         return reviewer(task, ReviewPurpose.CHECK, runnableClis);
+    }
+
+    /**
+     * The model that writes a task's spec: planning reads the code and writes criteria, it doesn't write the product,
+     * so a cheaper model does it well enough. Empty: the task's own model (when nothing cheaper can run).
+     */
+    default Optional<TaskModelChoice> planner(Task task, java.util.Set<String> runnableClis) {
+        return Optional.empty();
+    }
+
+    /**
+     * The model that fixes a failed verification: the failing command already points at the file and line, so it is a
+     * narrow job a standard model does well — and it repeats (a failed check, a fix, another check), which is where the
+     * money went. Empty: the task's own model (nothing cheaper can run, or nothing should).
+     */
+    default Optional<TaskModelChoice> fixer(Task task, java.util.Set<String> runnableClis) {
+        return Optional.empty();
     }
 }

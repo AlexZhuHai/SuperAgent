@@ -57,6 +57,15 @@ class ClaudeUsageLedgerTest {
     }
 
     @Test
+    void exactRelayAliasUsesRequestedModelWithoutDroppingDifferentModels() {
+        var used = ClaudeCliAgentRunner.withModel(List.of(
+                new TokenUsage("claude-opus-5-5", 2, 10, 0, 0, 1, 0, null),
+                new TokenUsage("MaaS_Cl_Opus_5.5_20260922_ULT", 3, 20, 0, 0, 2, 0, null),
+                new TokenUsage("MaaS_Cl_Sonnet_5.5_20260922_ULT", 4, 0, 0, 0, 3, 0, null)), "claude-opus-5-5");
+        assertThat(counts(used)).isEqualTo("claude-opus-5-5 5/30/0/3, MaaS_Cl_Sonnet_5.5_20260922_ULT 4/0/0/3");
+    }
+
+    @Test
     void aResumedTurnIsBilledItsOwnShareAndTheTurnsAddUpToTheCliTotal() {
         ClaudeUsageLedger ledger = new ClaudeUsageLedger();
         var first = ledger.settle(result(TURN1), true);
@@ -174,9 +183,10 @@ class ClaudeUsageLedgerTest {
                 Tokens.parse(e.payload()).forEach(t -> billed.add(t.input() + "/" + t.output()));
             }
         };
-        runner.run(new AgentRunRequest("s1", null, dir.toString(), "hi", "sonnet", List.of(), false, null, null),
+        String session = java.util.UUID.randomUUID().toString(); // warm sessions are kept by id, JVM-wide
+        runner.run(new AgentRunRequest(session, null, dir.toString(), "hi", "sonnet", List.of(), false, null, null),
                 sink::accept, new Cancellation());
-        AgentRunRequest resume = new AgentRunRequest("s1", "s1", dir.toString(), "more", "sonnet", List.of(), false, null, null);
+        AgentRunRequest resume = new AgentRunRequest(session, session, dir.toString(), "more", "sonnet", List.of(), false, null, null);
         runner.run(resume, sink::accept, new Cancellation());
         runner.run(resume, sink::accept, new Cancellation());
         // After a restart nothing is known of the totals: the turn's own call, and no cost.

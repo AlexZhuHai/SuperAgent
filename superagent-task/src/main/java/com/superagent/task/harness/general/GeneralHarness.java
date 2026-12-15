@@ -1,11 +1,11 @@
 package com.superagent.task.harness.general;
 
 import com.superagent.core.task.Task;
-import com.superagent.task.harness.HarnessHost;
-import com.superagent.task.harness.HarnessRun;
-import com.superagent.task.harness.HarnessState;
-import com.superagent.task.harness.HarnessState.Status;
-import com.superagent.task.harness.TaskHarness;
+import com.superagent.plugin.api.HarnessHost;
+import com.superagent.plugin.api.HarnessRun;
+import com.superagent.plugin.api.HarnessState;
+import com.superagent.plugin.api.HarnessState.Status;
+import com.superagent.plugin.api.TaskHarness;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -26,7 +26,7 @@ public class GeneralHarness implements TaskHarness {
 
     private static final Logger log = LoggerFactory.getLogger(GeneralHarness.class);
 
-    public static final String KIND = "general", COMPLEX = "complex";
+    public static final String KIND = "general";
     static final String CRITERIA = "criteria", EXECUTE = "execute", CHECK = "check", DELIVER = "deliver";
     /** How many times a failed check sends the work back before the user is asked. */
     static final int RETURNS = 2;
@@ -52,9 +52,10 @@ public class GeneralHarness implements TaskHarness {
         return state(KIND, "执行");
     }
 
-    /** A complex task's record: its conclusion is what is checked. */
-    public HarnessState startSummary() {
-        return state(COMPLEX, "汇总");
+    /** A task that split its work: its conclusion is what is checked. */
+    /** {@code kind}: the splitting task's own kind, which its record is kept under. */
+    public HarnessState startSummary(String kind) {
+        return state(kind, "汇总");
     }
 
     private static HarnessState state(String harness, String work) {
@@ -179,7 +180,7 @@ public class GeneralHarness implements TaskHarness {
                     run.note("检查 " + s.round + " 轮仍未通过，按现在的样子交付并列出问题");
                     run.done(step, "未通过，照现状交付");
                 } else {
-                    run.waitFor(step, GeneralPrompts.stuck(s, issues));
+                    run.waitFor(step, GeneralPrompts.stuck(s, issues), com.superagent.core.advancement.WaitKind.CHECK_EXHAUSTED, GeneralPrompts.ANOTHER_ROUND);
                 }
             }
         }
@@ -312,7 +313,7 @@ public class GeneralHarness implements TaskHarness {
         if (!GeneralPrompts.asks(turn.text()) || run.host().onItsOwn(run.task())) {
             return false;
         }
-        run.waitFor(step, GeneralPrompts.question(turn.text()));
+        run.waitFor(step, GeneralPrompts.question(turn.text()), com.superagent.core.advancement.WaitKind.QUESTION, null);
         return true;
     }
 

@@ -32,17 +32,72 @@ record ApiAccess(String base, String key, boolean bearer) {
         if (credential == null) {
             return Optional.empty();
         }
-        return Optional.of(new ApiAccess(trim(credential.baseUrl(), entry.access().defaultBaseUrl()), credential.apiKey(),
-                credential.bearer()));
+        String base = trim(credential.baseUrl(), entry.access().defaultBaseUrl());
+        if ("deepseek".equals(entry.key())) {
+            // People often paste the OpenAI chat URL; DeepSeek's harness speaks Anthropic beside /models on the root.
+            base = normalizeDeepseekAnthropicBase(base);
+        }
+        return Optional.of(new ApiAccess(base, credential.apiKey(), credential.bearer()));
     }
 
     /** Where this endpoint lists models: its OpenAI-style API, which the Anthropic-compatible vendors keep beside it. */
     String modelsUrl(String providerKey) {
         return switch (providerKey) {
-            case "deepseek" -> base.replaceFirst("/anthropic$", "") + "/models";
+            case "deepseek" -> deepseekApiRoot(base) + "/models";
             case "glm" -> base.replaceFirst("/api/anthropic$", "/api/paas/v4") + "/models";
-            default -> base + "/models";
+            default -> {
+                String plan = planRoot(base);
+                yield (plan == null ? base : plan + "/v1") + "/models";
+            }
         };
+    }
+
+    /**
+     * A plan endpoint's site root ({@code https://host/plan/v3} → {@code https://host}). The plan path serves
+     * inference only; the site's {@code /v1/models} carries the catalogue (Tencent TokenHub works this way).
+     */
+    static String planRoot(String base) {
+        if (blank(base)) {
+            return null;
+        }
+        try {
+            java.net.URI u = java.net.URI.create(base.strip().replaceAll("/+$", ""));
+            String path = u.getPath() == null ? "" : u.getPath();
+            if (path.matches(".*/plan(/[^/]+)?") && u.getScheme() != null && u.getRawAuthority() != null) {
+                return u.getScheme() + "://" + u.getRawAuthority();
+            }
+        } catch (RuntimeException ignored) {
+            // not a URL we can read: fall back to the provider's normal models path
+        }
+        return null;
+    }
+
+    /**
+     * DeepSeek's OpenAI root ({@code https://api.deepseek.com}). Strips {@code /anthropic}, {@code /v1}, and
+     * {@code /chat/completions} that people paste as the "endpoint".
+     */
+    static String deepseekApiRoot(String base) {
+        String b = blank(base) ? "https://api.deepseek.com" : base.strip().replaceAll("/+$", "");
+        b = b.replaceFirst("/anthropic$", "");
+        b = b.replaceFirst("/chat/completions$", "");
+        b = b.replaceFirst("/v1$", "");
+        return b;
+    }
+
+    /** Anthropic-compatible base the DeepSeek harness uses ({@code …/anthropic}); a gateway states its own. */
+    static String normalizeDeepseekAnthropicBase(String base) {
+        String b = blank(base) ? "https://api.deepseek.com" : base.strip().replaceAll("/+$", "");
+        if (b.endsWith("/anthropic")) {
+            return b;
+        }
+        String root = deepseekApiRoot(b);
+        try {
+            java.net.URI u = java.net.URI.create(root);
+            String host = u.getHost() == null ? "" : u.getHost().toLowerCase(java.util.Locale.ROOT);
+            return host.endsWith("deepseek.com") ? root + "/anthropic" : root;
+        } catch (RuntimeException e) {
+            return root + "/anthropic";
+        }
     }
 
     boolean viaGateway() {

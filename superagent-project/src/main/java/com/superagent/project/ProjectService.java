@@ -17,6 +17,7 @@ import com.superagent.core.project.ProjectContextStore;
 import com.superagent.core.project.ProjectAccess;
 import com.superagent.core.project.ProjectItemKind;
 import com.superagent.core.project.ProjectItemStore;
+import com.superagent.core.project.ProjectLeads;
 import com.superagent.core.project.ProjectMember;
 import com.superagent.core.project.ProjectMemory;
 import com.superagent.core.project.ProjectRepo;
@@ -63,6 +64,34 @@ public class ProjectService implements ProjectAccess {
     private final WorkFileStore files;
     private final AgentStore agents;
     private final UserStore users;
+    private com.superagent.core.project.ProjectRepoPathStore repoPaths; // null in tests: members keep no paths
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setRepoPaths(com.superagent.core.project.ProjectRepoPathStore repoPaths) {
+        this.repoPaths = repoPaths;
+    }
+
+    // Department visibility: a project with departments can be read by the people in them.
+    private com.superagent.core.project.ProjectDepartmentStore visibility;
+    private com.superagent.core.org.OrgStore org; // null in tests: no department lookup
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setVisibility(com.superagent.core.project.ProjectDepartmentStore visibility) {
+        this.visibility = visibility;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setOrg(com.superagent.core.org.OrgStore org) {
+        this.org = org;
+    }
+
+    // Lazy: the lead's maker (the agent module) itself reads projects.
+    private org.springframework.beans.factory.ObjectProvider<ProjectLeads> leads; // null in tests: no lead agent
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void setLeads(org.springframework.beans.factory.ObjectProvider<ProjectLeads> leads) {
+        this.leads = leads;
+    }
 
     public ProjectService(ProjectStore store, ProjectItemStore items, ProjectContextStore context, ProjectFolderStore folders,
                           WorkFileStore files, AgentStore agents, UserStore users) {
@@ -83,6 +112,10 @@ public class ProjectService implements ProjectAccess {
                 now, now, null);
         store.save(p);
         store.saveMember(new ProjectMember(p.id(), owner, owner, true, now, now));
+        ProjectLeads maker = leads == null ? null : leads.getIfAvailable();
+        if (maker != null) {
+            items.assign(ProjectItemKind.AGENT, maker.createLead(owner, p.name()), p.id());
+        }
         log.info("project {} created by {}", p.id(), owner);
         return toDto(p, owner);
     }
@@ -90,13 +123,21 @@ public class ProjectService implements ProjectAccess {
     /** The user's projects: active ones first, then archived, most recently changed first. */
     public List<ProjectDto> list(String user) {
         Set<String> mine = new LinkedHashSet<>(store.projectsOf(user));
+        Set<String> departments = visibleDepartments(user);
+        if (!departments.isEmpty()) {
+            visibility.all().forEach((projectId, ids) -> {
+                if (ids.stream().anyMatch(departments::contains)) {
+                    mine.add(projectId);
+                }
+            });
+        }
         return store.list().stream().filter(p -> mine.contains(p.id()))
                 .sorted(Comparator.comparing(Project::archived).thenComparing(Project::updatedAt, Comparator.reverseOrder()))
                 .map(p -> toDto(p, user)).toList();
     }
 
     public ProjectDto get(String id, String user) {
-        return toDto(requireMember(id, user), user);
+        return toDto(requireVisible(id, user), user);
     }
 
     public ProjectDto update(String id, String user, String name, String description) {
@@ -155,7 +196,59 @@ public class ProjectService implements ProjectAccess {
 
     public List<ProjectRepoDto> repos(String id, String user) {
         requireMember(id, user);
-        return context.repos(id).stream().map(this::toDto).toList();
+        Map<String, String> mine = repoPaths == null ? Map.of() : repoPaths.paths(id, user);
+        return context.repos(id).stream().map(r -> withPath(toDto(r), mine.get(r.id()))).toList();
+    }
+
+    /**
+     * Where {@code user} keeps one of the project's repositories on their own computer (v0.4 §8): a coding task they set
+     * to run there works in that checkout. Any member, for themselves; a blank path forgets it.
+     */
+    public List<ProjectRepoDto> setMyRepoPath(String id, String user, String repoId, ProjectRequests.RepoPath r) {
+        requireWritable(requireMember(id, user));
+        if (repoPaths == null) {
+            throw new IllegalStateException("project repository paths are not stored here");
+        }
+        context.repos(id).stream().filter(x -> x.id().equals(repoId)).findFirst()
+                .orElseThrow(() -> new ProjectNotFoundException(repoId));
+        repoPaths.set(id, repoId, user, checkedPath(r == null ? null : r.path()));
+        return repos(id, user);
+    }
+
+    /** An absolute path on the member's computer (Unix or Windows), or null to forget it. */
+    static String checkedPath(String path) {
+        String p = blank(path) == null ? null : path.strip();
+        if (p == null) {
+            return null;
+        }
+        if (p.length() > 1024 || p.chars().anyMatch(Character::isISOControl)) {
+            throw new IllegalArgumentException("路径太长或含有控制字符");
+        }
+        if (!p.startsWith("/") && !p.matches("(?i)[a-z]:[\\\\/].*")) {
+            throw new IllegalArgumentException("请填你电脑上仓库的完整路径，如 /Users/you/code/app 或 C:\\code\\app");
+        }
+        return p;
+    }
+
+    @Override
+    public Optional<String> localRepoPath(String projectId, String repoLocation, String user) {
+        if (repoPaths == null || projectId == null || repoLocation == null || user == null) {
+            return Optional.empty();
+        }
+        return context.repos(projectId).stream().filter(r -> sameRepo(r.location(), repoLocation)).findFirst()
+                .map(r -> repoPaths.paths(projectId, user).get(r.id()));
+    }
+
+    /** {@code https://host/a/b.git}, {@code https://host/a/b/} and {@code https://HOST/a/b} are one repository. */
+    static boolean sameRepo(String a, String b) {
+        java.util.function.UnaryOperator<String> plain = x -> x.strip().replaceAll("/+$", "").replaceAll("(?i)\\.git$", "")
+                .toLowerCase(java.util.Locale.ROOT);
+        return plain.apply(a).equals(plain.apply(b));
+    }
+
+    private static ProjectRepoDto withPath(ProjectRepoDto d, String path) {
+        return new ProjectRepoDto(d.id(), d.name(), d.location(), d.defaultBranch(), d.delivery(), d.purpose(), d.updatedBy(),
+                d.updatedByName(), d.updatedAt(), d.agentId(), d.agentName(), path);
     }
 
     /** Adds a repository ({@code repoId} null) or changes one. Owner only. */
@@ -360,38 +453,7 @@ public class ProjectService implements ProjectAccess {
         return n;
     }
 
-    // --- agents ---
-
-    /**
-     * Moves the user's own agent into a project they are in (or out of any project when {@code projectId} is null).
-     * An agent is in at most one project; the SuperAgent is each person's own and never in one.
-     */
-    public void setAgentProject(String agentId, String user, String projectId) {
-        Agent a = agents.find(agentId).filter(x -> x.status() != AgentStatus.DELETED)
-                .orElseThrow(() -> new IllegalArgumentException("没有这个 Agent：" + agentId));
-        if (!Objects.equals(a.owner(), user)) {
-            throw new ProjectForbiddenException("只有 Agent 的所有者能把它放进或移出项目");
-        }
-        if (a.isSuper()) {
-            throw new IllegalArgumentException("SuperAgent 不能放进项目");
-        }
-        if (projectId == null || projectId.isBlank()) {
-            items.unassign(ProjectItemKind.AGENT, agentId);
-            return;
-        }
-        Project p = requireMember(projectId, user);
-        if (p.archived()) {
-            throw new IllegalArgumentException("项目已归档，不能再放入 Agent");
-        }
-        items.assign(ProjectItemKind.AGENT, agentId, projectId);
-    }
-
     // --- ProjectAccess ---
-
-    @Override
-    public void placeAgent(String agentId, String user, String projectId) {
-        setAgentProject(agentId, user, projectId);
-    }
 
     @Override
     public List<String> agentsThroughProjects(String user) {
@@ -414,6 +476,11 @@ public class ProjectService implements ProjectAccess {
     }
 
     @Override
+    public boolean isLead(String agentId) {
+        return projectOfAgent(agentId).filter(pid -> agentId.equals(leadOf(pid))).isPresent();
+    }
+
+    @Override
     public boolean archived(String agentId) {
         return projectOfAgent(agentId).flatMap(store::find).map(Project::archived).orElse(false);
     }
@@ -424,8 +491,10 @@ public class ProjectService implements ProjectAccess {
             return false;
         }
         List<String> mine = store.projectsOf(user);
-        return items.projectOf(kind, itemId).map(mine::contains).orElse(false)
-                || (kind == ProjectItemKind.FILE && folders.projectsOfFile(itemId).stream().anyMatch(mine::contains));
+        Set<String> departments = visibleDepartments(user);
+        java.util.function.Predicate<String> visible = pid -> mine.contains(pid) || inItsDepartments(pid, departments);
+        return items.projectOf(kind, itemId).filter(visible::test).isPresent()
+                || (kind == ProjectItemKind.FILE && folders.projectsOfFile(itemId).stream().anyMatch(visible::test));
     }
 
     @Override
@@ -473,6 +542,11 @@ public class ProjectService implements ProjectAccess {
     }
 
     @Override
+    public boolean owns(String projectId, String user) {
+        return projectId != null && user != null && store.find(projectId).map(p -> user.equals(p.owner())).orElse(false);
+    }
+
+    @Override
     public boolean projectArchived(String projectId) {
         return projectId != null && store.find(projectId).map(Project::archived).orElse(false);
     }
@@ -497,6 +571,11 @@ public class ProjectService implements ProjectAccess {
     @Override
     public Map<String, String> projectsOfKind(ProjectItemKind kind) {
         return kind == null ? Map.of() : items.projectsOfKind(kind);
+    }
+
+    @Override
+    public List<ProjectRepo> reposOfTask(String taskId) {
+        return projectOfTask(taskId).map(context::repos).orElse(List.of());
     }
 
     @Override
@@ -548,6 +627,45 @@ public class ProjectService implements ProjectAccess {
         return store.find(id).orElseThrow(() -> new ProjectNotFoundException(id));
     }
 
+    /** Reading: a member, or someone in one of the project's departments. Changing anything still needs membership. */
+    private Project requireVisible(String id, String user) {
+        Project p = require(id);
+        if (user == null || (!store.projectsOf(user).contains(id) && !inItsDepartments(id, visibleDepartments(user)))) {
+            throw new ProjectNotFoundException(id); // someone else's project reads as "not found"
+        }
+        return p;
+    }
+
+    /** The departments the person is in; empty when the project has no departments or the organisation isn't wired. */
+    private Set<String> visibleDepartments(String user) {
+        if (visibility == null || org == null || user == null) {
+            return Set.of();
+        }
+        Set<String> ids = new LinkedHashSet<>();
+        org.memberships().stream().filter(m -> m.userId().equals(user)).forEach(m -> ids.add(m.departmentId()));
+        return ids;
+    }
+
+    private boolean inItsDepartments(String projectId, Set<String> departments) {
+        return visibility != null && !departments.isEmpty()
+                && visibility.list(projectId).stream().anyMatch(departments::contains);
+    }
+
+    /** The owner decides who else may read the project: the departments they pick, empty for members only. */
+    public ProjectDto setDepartments(String id, String user, List<String> departmentIds) {
+        Project p = requireOwner(id, user);
+        if (visibility != null) {
+            Set<String> known = new LinkedHashSet<>();
+            if (org != null) {
+                org.departments().forEach(d -> known.add(d.id()));
+            }
+            List<String> chosen = (departmentIds == null ? List.<String>of() : departmentIds).stream()
+                    .filter(known::contains).distinct().toList();
+            visibility.save(id, chosen);
+        }
+        return toDto(p, user);
+    }
+
     private Project requireMember(String id, String user) {
         Project p = require(id);
         if (user == null || !store.projectsOf(user).contains(id)) {
@@ -580,12 +698,27 @@ public class ProjectService implements ProjectAccess {
                 .sorted(Comparator.comparing((ProjectMember m) -> !m.username().equals(p.owner())))
                 .map(m -> new ProjectDto.Member(m.username(), displayName(m.username()), m.username().equals(p.owner())))
                 .toList();
-        List<String> agentIds = items.items(ProjectItemKind.AGENT, p.id()).stream()
-                .filter(id -> agents.find(id).filter(a -> a.status() != AgentStatus.DELETED).isPresent()).toList();
+        String lead = leadOf(p.id());
         return new ProjectDto(p.id(), p.name(), p.description(), p.owner(), displayName(p.owner()),
-                p.status().name().toLowerCase(), Objects.equals(p.owner(), viewer), members, agentIds,
+                p.status().name().toLowerCase(), Objects.equals(p.owner(), viewer), members, departmentsOf(p.id()), lead,
                 items.items(ProjectItemKind.TASK, p.id()).size(), filesIn(p.id()).size(),
                 p.createdAt(), p.updatedAt(), p.archivedAt());
+    }
+
+    private List<ProjectDto.Department> departmentsOf(String projectId) {
+        if (visibility == null || org == null) {
+            return List.of();
+        }
+        Map<String, String> names = new HashMap<>();
+        org.departments().forEach(d -> names.put(d.id(), d.name()));
+        return visibility.list(projectId).stream().map(id -> new ProjectDto.Department(id, names.getOrDefault(id, id)))
+                .toList();
+    }
+
+    /** The project's lead agent (the one agent it has), or null. */
+    public String leadOf(String projectId) {
+        return items.items(ProjectItemKind.AGENT, projectId).stream()
+                .filter(id -> agents.find(id).filter(a -> a.status() != AgentStatus.DELETED).isPresent()).findFirst().orElse(null);
     }
 
     private ProjectRepoDto toDto(ProjectRepo r) {

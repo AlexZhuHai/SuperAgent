@@ -28,7 +28,46 @@ public record CreateTaskRequest(
         /** Tasks that must be done before this one starts (ids the creator can see); null or empty = none. */
         java.util.List<String> after,
         /** A writing task's genre: the name of a genre pack (a company skill) or its id; null: the company's fallback, 通用长文. */
-        String genre) {
+        String genre,
+        /** The requirements this task is done for (#12 or an external key), comma-separated for several; null = none. */
+        String requirement,
+        /**
+         * A coding task's change size: {@code small} for a change of one or two files (the spec step is skipped and the
+         * plan is written inside the develop step); null or anything else = the normal seven steps.
+         */
+        String size,
+        /** Null uses the task's project (or the pool for a task without one); "pool" or "" selects the company pool. */
+        String requirementScope,
+        /** Where it runs: {@code cloud} or {@code my_computer} (its owner's own); null: where its owner runs that agent. */
+        String runOn) {
+
+    public CreateTaskRequest(String title, String brief, String source, String repo, String branch, String flow,
+                             String model, String agentType, String kind, String tier, String continuesFrom, String delivery,
+                             java.util.List<String> after, String genre, String requirement, String size,
+                             String requirementScope) {
+        this(title, brief, source, repo, branch, flow, model, agentType, kind, tier, continuesFrom, delivery, after, genre,
+                requirement, size, requirementScope, null);
+    }
+
+    public CreateTaskRequest(String title, String brief, String source, String repo, String branch, String flow,
+                             String model, String agentType, String kind, String tier, String continuesFrom, String delivery,
+                             java.util.List<String> after, String genre, String requirement) {
+        this(title, brief, source, repo, branch, flow, model, agentType, kind, tier, continuesFrom, delivery, after, genre,
+                requirement, null);
+    }
+
+    public CreateTaskRequest(String title, String brief, String source, String repo, String branch, String flow,
+                             String model, String agentType, String kind, String tier, String continuesFrom, String delivery,
+                             java.util.List<String> after, String genre, String requirement, String size) {
+        this(title, brief, source, repo, branch, flow, model, agentType, kind, tier, continuesFrom, delivery, after, genre,
+                requirement, size, null);
+    }
+
+    public CreateTaskRequest(String title, String brief, String source, String repo, String branch, String flow,
+                             String model, String agentType, String kind, String tier, String continuesFrom, String delivery,
+                             java.util.List<String> after, String genre) {
+        this(title, brief, source, repo, branch, flow, model, agentType, kind, tier, continuesFrom, delivery, after, genre, null);
+    }
 
     public CreateTaskRequest(String title, String brief, String source, String repo, String branch, String flow,
                              String model, String agentType, String kind, String tier, String continuesFrom, String delivery,

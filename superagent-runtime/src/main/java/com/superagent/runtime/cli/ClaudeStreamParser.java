@@ -27,6 +27,7 @@ import java.util.Optional;
  *   <li>…{@code "delta":{"type":"thinking_delta","thinking":...}} → THINKING</li>
  *   <li>{@code "content_block_start"} with {@code content_block.type=="tool_use"} → TOOL_USE</li>
  *   <li>{@code {"type":"user","message":{"content":[{"type":"tool_result",...}]}}} → TOOL_RESULT (the tool's returned text)</li>
+ *   <li>{@code {"type":"system","subtype":"compact_boundary","compact_metadata":{...}}} → COMPACTED</li>
  *   <li>{@code {"type":"result","result":...,"is_error":...}} → RESULT (or ERROR)</li>
  * </ul>
  */
@@ -58,7 +59,12 @@ public class ClaudeStreamParser {
      */
     public record ResultUsage(String sessionId, List<TokenUsage> sinceLast, Double sinceLastCostUsd,
                               List<TokenUsage> cumulative, Double totalCostUsd, List<TokenUsage> calls,
-                              long contextTokens) {
+                              long contextTokens, Map<String, Integer> requests) {
+
+        public ResultUsage(String sessionId, List<TokenUsage> sinceLast, Double sinceLastCostUsd,
+                           List<TokenUsage> cumulative, Double totalCostUsd, List<TokenUsage> calls, long contextTokens) {
+            this(sessionId, sinceLast, sinceLastCostUsd, cumulative, totalCostUsd, calls, contextTokens, Map.of());
+        }
     }
 
     public Optional<ParsedEvent> parse(String line) {
@@ -84,9 +90,15 @@ public class ClaudeStreamParser {
     }
 
     private Optional<ParsedEvent> parseSystem(JsonNode root) {
-        if ("init".equals(root.path("subtype").asText(""))) {
+        String subtype = root.path("subtype").asText("");
+        if ("init".equals(subtype)) {
             String sessionId = root.path("session_id").asText("");
             return Optional.of(new ParsedEvent(AgentEventType.SYSTEM, sessionId));
+        }
+        if ("compact_boundary".equals(subtype)) { // checked against Claude Code 2.1.332's own wire format
+            JsonNode meta = root.path("compact_metadata");
+            return Optional.of(new ParsedEvent(AgentEventType.COMPACTED, Compaction.payload(
+                    meta.path("trigger").asText("auto"), meta.path("pre_tokens").asLong(0), meta.path("post_tokens").asLong(0))));
         }
         return Optional.empty();
     }
@@ -94,6 +106,23 @@ public class ClaudeStreamParser {
     private Optional<ParsedEvent> parseStreamEvent(JsonNode event) {
         String eventType = event.path("type").asText("");
         switch (eventType) {
+            case "message_start" -> {
+                JsonNode message = event.path("message");
+                String id = message.path("id").asText("");
+                if (!id.isEmpty()) {
+                    streamMessageId = id;
+                    JsonNode usage = message.path("usage");
+                    if (usage.isObject()) mergeMessageUsage(id, usage);
+                    String model = message.path("model").asText(null);
+                    if (model != null) messageModel.put(id, model);
+                }
+                return Optional.empty();
+            }
+            case "message_delta" -> {
+                JsonNode usage = event.path("usage");
+                if (streamMessageId != null && usage.isObject()) mergeMessageUsage(streamMessageId, usage);
+                return Optional.empty();
+            }
             case "content_block_delta" -> {
                 JsonNode delta = event.path("delta");
                 String deltaType = delta.path("type").asText("");
@@ -166,6 +195,30 @@ public class ClaudeStreamParser {
     private final Map<String, JsonNode> messageUsage = new LinkedHashMap<>();
     private final Map<String, String> messageModel = new HashMap<>();
     private boolean resultSeen;
+    private String streamMessageId;
+
+    private void mergeMessageUsage(String id, JsonNode incoming) {
+        JsonNode previous = messageUsage.get(id);
+        com.fasterxml.jackson.databind.node.ObjectNode merged = previous != null && previous.isObject()
+                ? ((com.fasterxml.jackson.databind.node.ObjectNode) previous).deepCopy() : mapper.createObjectNode();
+        incoming.fields().forEachRemaining(entry -> {
+            JsonNode old = merged.get(entry.getKey());
+            JsonNode value = entry.getValue();
+            if (value.isNumber() && old != null && old.isNumber()) {
+                merged.put(entry.getKey(), Math.max(old.asLong(), value.asLong()));
+            } else if (value.isObject() && old != null && old.isObject()) {
+                com.fasterxml.jackson.databind.node.ObjectNode nested = ((com.fasterxml.jackson.databind.node.ObjectNode) old).deepCopy();
+                value.fields().forEachRemaining(n -> {
+                    JsonNode prior = nested.get(n.getKey());
+                    if (n.getValue().isNumber() && prior != null && prior.isNumber())
+                        nested.put(n.getKey(), Math.max(prior.asLong(), n.getValue().asLong()));
+                    else nested.set(n.getKey(), n.getValue());
+                });
+                merged.set(entry.getKey(), nested);
+            } else merged.set(entry.getKey(), value);
+        });
+        messageUsage.put(id, merged);
+    }
 
     private void noteUsage(JsonNode root) {
         JsonNode message = root.path("message");
@@ -174,8 +227,9 @@ public class ClaudeStreamParser {
         if (!usage.isObject() || id.isEmpty()) {
             return;
         }
-        messageUsage.put(id, usage);
-        messageModel.put(id, message.path("model").asText(null));
+        mergeMessageUsage(id, usage);
+        String model = message.path("model").asText(null);
+        if (model != null) messageModel.put(id, model);
     }
 
     private static List<TokenUsage> byModel(JsonNode byModel) {
@@ -245,7 +299,14 @@ public class ClaudeStreamParser {
         }
         String session = root.path("session_id").asText("");
         return new ResultUsage(session.isEmpty() ? null : session, sinceLast, sinceLastCost,
-                cumulative == null ? List.of() : cumulative, total, calls, context);
+                cumulative == null ? List.of() : cumulative, total, calls, context, requests());
+    }
+
+    /** API requests this run made so far, per model the messages named ("" for none). */
+    public Map<String, Integer> requests() {
+        Map<String, Integer> out = new LinkedHashMap<>();
+        messageUsage.keySet().forEach(id -> out.merge(String.valueOf(messageModel.get(id) == null ? "" : messageModel.get(id)), 1, Integer::sum));
+        return out;
     }
 
     /**

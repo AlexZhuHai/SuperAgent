@@ -189,10 +189,30 @@ public class NoticeService {
                     e.requester() == null ? null : "提出人：" + e.requester(), e.due() == null ? null : "截止：" + e.due(),
                     e.taskId() == null ? null : "已转成任务").filter(s -> s != null && !s.isBlank()).toList());
             Notice n = upsert(e.owner(), key, Notice.Kind.ACTION, e.title(), body.isEmpty() ? null : body,
-                    e.source() == null ? "飞书" : "飞书 · " + e.source(), "todo", e.todoId());
+                    "手动录入".equals(e.source()) ? "你" : e.source() == null ? "飞书" : "飞书 · " + e.source(), "todo", e.todoId());
             if (n.state() != state) {
                 save(n.withState(state));
             }
+        });
+    }
+
+    @EventListener
+    public void onRequirement(NoticeEvents.RequirementNeedsYou e) {
+        guard(() -> {
+            String scope = e.projectId() == null ? "" : e.projectId();
+            String key = "requirement:" + scope + ":" + e.key();
+            if (e.needs() == null) {
+                store.findByKey(e.owner(), key).filter(n -> n.state() == Notice.State.OPEN)
+                        .ifPresent(n -> save(n.withState(Notice.State.DONE)));
+                return;
+            }
+            String what = switch (e.needs()) {
+                case "approve" -> "需求待批准";
+                case "confirm_done" -> "请你确认需求是否做完";
+                default -> "需求卡住了";
+            };
+            upsert(e.owner(), key, Notice.Kind.CONFIRM, what + "：" + e.label() + " " + e.title(), e.note(), "SuperAgent",
+                    "requirement", scope + "|" + e.key());
         });
     }
 
@@ -220,13 +240,34 @@ public class NoticeService {
         this.users = users;
     }
 
+    /** A person reaching 50 / 80 / 90 / 100% of this month's quota: one item per level, opening their usage. */
+    @EventListener
+    public void onQuota(NoticeEvents.QuotaReached e) {
+        String title = e.percent() >= 100
+                ? String.format("本月额度已用完（$%.2f / $%.2f），新对话和新任务暂停，%s 恢复", e.used(), e.limit(), e.resetsOn())
+                : String.format("本月额度已用 %d%%（$%.2f / $%.2f），%s 重置", e.percent(), e.used(), e.limit(), e.resetsOn());
+        String body = e.percent() >= 100 ? "在跑的回复和任务会继续跑完。需要更多额度请联系管理员。" : null;
+        guard(() -> upsert(e.owner(), "quota:" + e.resetsOn() + ":" + e.percent(), Notice.Kind.NOTICE, title, body, "系统",
+                "usage", null));
+    }
+
+    /** The admins hear when a channel's connection fails: messages may not arrive until it recovers. */
+    @EventListener
+    public void onChannelUnhealthy(NoticeEvents.ChannelUnhealthy e) {
+        String label = com.superagent.core.inbox.EventSource.label(e.channel());
+        String title = label + " 连接异常，消息可能收不到";
+        String body = "原因：" + (e.reason() == null || e.reason().isBlank() ? "未知" : e.reason())
+                + "。可到「办公软件」检查配置，或等它自动重连。";
+        for (String admin : admins()) {
+            guard(() -> upsert(admin, "channel-unhealthy:" + e.channel(), Notice.Kind.NOTICE, title, body,
+                    "系统", "office-suites", null));
+        }
+    }
+
     /** The admins hear when conversations leave the default model, and when they're back on it (same item). */
     @EventListener
     public void onDefaultModel(NoticeEvents.DefaultModelChanged e) {
-        Set<String> admins = new LinkedHashSet<>();
-        if (users != null) {
-            users.listUsers().stream().filter(u -> u.enabled() && u.isAdmin()).forEach(u -> admins.add(u.id()));
-        }
+        Set<String> admins = admins();
         String title = e.down() ? "默认模型 " + e.defaultModel() + " 用不了，对话已自动改用 " + e.inUse()
                 : "默认模型 " + e.defaultModel() + " 已恢复，对话已改回";
         String body = e.down() ? "用户无感知。原因：" + (e.reason() == null || e.reason().isBlank() ? "未知" : e.reason())
@@ -234,6 +275,25 @@ public class NoticeService {
         for (String admin : admins) {
             guard(() -> upsert(admin, "default-model", Notice.Kind.NOTICE, title, body, "系统", null, null));
         }
+    }
+
+    /** One item per reason when the external requirement source's tools changed and an administrator must look again. */
+    @EventListener
+    public void onRequirementSource(NoticeEvents.RequirementSourceNeedsReview e) {
+        String reason = e.reason() == null || e.reason().isBlank() ? "对方的工具定义变了" : e.reason();
+        String key = "requirement-source:" + Integer.toHexString(reason.hashCode());
+        for (String admin : admins()) {
+            guard(() -> upsert(admin, key, Notice.Kind.CONFIRM, "需求来源需要重新确认",
+                    reason + "。到「系统设置 → 需求来源」重新读取工具并确认。", "系统", "settings", null));
+        }
+    }
+
+    private Set<String> admins() {
+        Set<String> admins = new LinkedHashSet<>();
+        if (users != null) {
+            users.listUsers().stream().filter(u -> u.enabled() && u.isAdmin()).forEach(u -> admins.add(u.id()));
+        }
+        return admins;
     }
 
     /** One-time import of what was already waiting before the to-do page existed. */

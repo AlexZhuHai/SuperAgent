@@ -1,5 +1,6 @@
 package com.superagent.event;
 
+import com.superagent.core.channel.ChannelSendOrigin;
 import com.superagent.core.inbox.EventPriority;
 import com.superagent.core.inbox.EventSource;
 import com.superagent.core.inbox.EventSourceStore;
@@ -7,7 +8,7 @@ import com.superagent.core.inbox.InboxEvent;
 import com.superagent.core.inbox.InboxEventStore;
 import com.superagent.core.inbox.InboxNotifyRequested;
 import com.superagent.core.inbox.InboxProcessor;
-import com.superagent.core.org.OrgStore;
+import com.superagent.core.org.OrgDirectory;
 import com.superagent.core.tenant.TenantContext;
 import com.superagent.core.user.User;
 import com.superagent.core.user.UserStore;
@@ -53,13 +54,12 @@ public class InboxService implements SmartLifecycle {
 
     private static final Logger log = LoggerFactory.getLogger(InboxService.class);
     static final int BATCH_LIMIT = 300;
-    private static final Duration HOURLY = Duration.ofHours(1);
     private static final Duration RETRY_AFTER_FAILURE = Duration.ofMinutes(10);
 
     private final InboxEventStore events;
     private final EventSourceStore sources;
     private final InboxProcessor processor;
-    private final OrgStore org;
+    private final OrgDirectory org;
     private final UserStore users;
     private final int retentionDays;
     private final Map<String, Object> ownerLocks = new ConcurrentHashMap<>();
@@ -73,8 +73,63 @@ public class InboxService implements SmartLifecycle {
     private volatile boolean running;
 
     private final CompanyService companies;
+    /** The outgoing queue, resolved lazily: the queue's senders depend on this service, so eager injection cycles. */
+    private org.springframework.beans.factory.ObjectProvider<com.superagent.event.channel.ChannelOutboxService> outboxProvider;
+    /** Wake-up for a processor that pulls; null in tests. */
+    private org.springframework.context.ApplicationEventPublisher arrivals;
+    /** Per-channel counters; null in tests. */
+    private com.superagent.event.channel.ChannelHealthService health;
+    /** The company's rules (quiet window, digest time); null in tests, where the defaults apply. */
+    private com.superagent.core.settings.SystemSettingStore settings;
+    /** What went out through which channel; null in tests. */
+    private com.superagent.core.notify.NotificationLogStore notificationLog;
+    /** Groups messages into the thing they are about; null in tests. */
+    private com.superagent.event.cluster.EventClusterService clusters;
+    /** Turns a message that clearly asks for work into a task proposal; null in tests. */
+    private com.superagent.event.AutoTaskRules autoTasks;
+    /** Wall clock; a test sets it so ingested and ticked times line up. */
+    private java.util.function.Supplier<Instant> clock = Instant::now;
 
-    public InboxService(CompanyService companies, InboxEventStore events, EventSourceStore sources, InboxProcessor processor, OrgStore org,
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setSettings(com.superagent.core.settings.SystemSettingStore settings) {
+        this.settings = settings;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setOutbox(org.springframework.beans.factory.ObjectProvider<com.superagent.event.channel.ChannelOutboxService> outbox) {
+        this.outboxProvider = outbox;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setArrivals(org.springframework.context.ApplicationEventPublisher arrivals) {
+        this.arrivals = arrivals;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setHealth(com.superagent.event.channel.ChannelHealthService health) {
+        this.health = health;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setClusters(com.superagent.event.cluster.EventClusterService clusters) {
+        this.clusters = clusters;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setAutoTasks(com.superagent.event.AutoTaskRules autoTasks) {
+        this.autoTasks = autoTasks;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setNotificationLog(com.superagent.core.notify.NotificationLogStore notificationLog) {
+        this.notificationLog = notificationLog;
+    }
+
+    void useClock(java.util.function.Supplier<Instant> clock) {
+        this.clock = clock;
+    }
+
+    public InboxService(CompanyService companies, InboxEventStore events, EventSourceStore sources, InboxProcessor processor, OrgDirectory org,
                         UserStore users, @Value("${superagent.inbox.retention-days:30}") int retentionDays) {
         this.companies = companies;
         this.events = events;
@@ -94,13 +149,36 @@ public class InboxService implements SmartLifecycle {
      * message is dropped. An urgent one is processed immediately on a background thread.
      */
     public InboxEvent ingest(EventSource source, InboxEvent e, boolean fromOwner, boolean fromBot) {
-        TriageRules.Decision d = TriageRules.triage(e, fromOwner, fromBot, people(source.owner()));
+        String blocked = settings == null ? null
+                : com.superagent.core.inbox.InboxSettings.blockedReason(settings.all(), e.source(), e.text());
+        TriageRules.Decision d = blocked == null
+                ? TriageRules.triage(e, fromOwner, fromBot, people(source.owner()))
+                : new TriageRules.Decision(EventPriority.IGNORE, blocked);
         boolean ignored = d.priority() == EventPriority.IGNORE;
+        Instant now = clock.get();
         InboxEvent triaged = new InboxEvent(e.id(), source.owner(), e.source(), e.externalId(), e.chatId(), e.chatName(),
                 e.chatType(), e.threadId(), e.senderId(), e.senderName(), e.text(), e.mentionsMe(), e.raw(),
-                d.priority(), d.reason(), ignored, ignored ? "ignored" : null, e.occurredAt(), Instant.now(), Instant.now());
+                d.priority(), d.reason(), ignored, ignored ? "ignored" : null, e.occurredAt(), now, now,
+                e.msgKind(), e.eventId(), e.senderType(), e.mentions(), e.replyTo(), null, null, e.projectId());
         if (!events.insertIfAbsent(triaged)) {
             return null;
+        }
+        if (clusters != null) {
+            try {
+                com.superagent.core.inbox.EventCluster cluster = clusters.observe(triaged);
+                if (autoTasks != null) {
+                    autoTasks.maybePropose(triaged, cluster);
+                }
+            } catch (RuntimeException failed) {
+                log.warn("inbox {}: could not cluster message {}: {}", triaged.owner(), triaged.id(), failed.getMessage());
+            }
+        }
+        if (arrivals != null) {
+            // A hint only: a processor pulls by cursor, so a lost wake-up costs nothing.
+            arrivals.publishEvent(new com.superagent.core.inbox.InboxArrived(triaged.owner(), triaged.id(), now));
+        }
+        if (health != null) {
+            health.received(source.type());
         }
         log.info("inbox {}: {} from {} in {} → {} ({})", source.owner(), triaged.source(), triaged.senderName(),
                 triaged.chatName(), d.priority(), d.reason());
@@ -108,6 +186,22 @@ public class InboxService implements SmartLifecycle {
             urgent.execute(TenantContext.wrap(() -> runWindow(source.owner(), source.type(), EventPriority.P0)));
         }
         return triaged;
+    }
+
+    /**
+     * The sender took a message back: every stored copy stays, marked recalled (and its raw kept). Returns how many
+     * copies were marked.
+     */
+    public int markRecalled(String source, String externalId, Instant at) {
+        List<InboxEvent> copies = events.findByExternal(source, externalId);
+        int marked = 0;
+        for (InboxEvent copy : copies) {
+            if (copy.recalledAt() == null) {
+                events.update(copy.recalled(at));
+                marked++;
+            }
+        }
+        return marked;
     }
 
     /**
@@ -136,14 +230,40 @@ public class InboxService implements SmartLifecycle {
     /** SuperAgent wants the owner told now: push it through every enabled source that can message them. */
     @EventListener
     public void onNotify(InboxNotifyRequested request) {
+        com.superagent.event.channel.ChannelOutboxService outbox =
+                outboxProvider == null ? null : outboxProvider.getIfAvailable();
         notifiers.forEach((type, notifier) -> sources.find(request.owner(), type).filter(EventSource::enabled)
                 .ifPresent(source -> {
+                    // One row per channel, kept whatever happens: it says what went out, and where it failed.
+                    com.superagent.core.notify.NotificationLog entry =
+                            com.superagent.core.notify.NotificationLog.pending(request.owner(), type, request.text());
+                    recordNotification(entry);
                     try {
-                        notifier.accept(source, request.text());
+                        if (outbox != null) {
+                            // Queued, not sent here: a slow channel can't hold up the inbox, and a failure retries.
+                            // The log id rides along so the queue can settle this row's status when the send lands.
+                            outbox.enqueue(request.owner(), type, request.text(), ChannelSendOrigin.SYSTEM, true,
+                                    "notif:" + entry.id());
+                        } else {
+                            notifier.accept(source, request.text());
+                            recordNotification(entry.sent());
+                        }
                     } catch (RuntimeException e) {
+                        recordNotification(entry.failed(e.getMessage()));
                         log.warn("inbox {}: could not push notification via {}: {}", request.owner(), type, e.getMessage());
                     }
                 }));
+    }
+
+    private void recordNotification(com.superagent.core.notify.NotificationLog entry) {
+        if (notificationLog == null) {
+            return;
+        }
+        try {
+            notificationLog.save(entry);
+        } catch (RuntimeException e) {
+            log.warn("inbox {}: could not keep the notification record: {}", entry.owner(), e.getMessage());
+        }
     }
 
     /** One scheduler pass over every enabled source; also retries urgent messages a failed run left behind. */
@@ -151,16 +271,16 @@ public class InboxService implements SmartLifecycle {
         for (String type : notifiersOrDefault()) {
             for (EventSource s : sources.listEnabled(type)) {
                 try {
-                    runWindow(s.owner(), type, EventPriority.P0);
-                    if (s.lastHourlyAt() == null || !now.isBefore(s.lastHourlyAt().plus(HOURLY))) {
-                        runWindow(s.owner(), type, EventPriority.P1);
-                        update(s.owner(), type, cur -> cur.withRuns(cur.lastDigestDate(), now));
-                    }
+                    runWindow(s.owner(), type, EventPriority.P0, now);
+                    // P1 is handed over once its conversations have gone quiet (see runWindow): a sentence still
+                    // being typed is not context yet.
+                    runWindow(s.owner(), type, EventPriority.P1, now);
+                    update(s.owner(), type, cur -> cur.withRuns(cur.lastDigestDate(), now));
                     ZoneId zone = zone(s.timezone());
                     ZonedDateTime local = now.atZone(zone);
-                    if (!local.toLocalTime().isBefore(digestTime(s.digestTime()))
+                    if (!local.toLocalTime().isBefore(digestAt(s.digestTime()))
                             && !local.toLocalDate().equals(s.lastDigestDate())) {
-                        runWindow(s.owner(), type, EventPriority.P2);
+                        runWindow(s.owner(), type, EventPriority.P2, now);
                         update(s.owner(), type, cur -> cur.withRuns(local.toLocalDate(), cur.lastHourlyAt()));
                     }
                 } catch (RuntimeException ex) {
@@ -170,9 +290,11 @@ public class InboxService implements SmartLifecycle {
         }
         LocalDate today = LocalDate.now(ZoneId.systemDefault());
         if (!today.equals(lastCleanup.put(TenantContext.require(), today))) {
-            int n = events.deleteBefore(now.minus(Duration.ofDays(retentionDays)));
+            int days = settings == null ? retentionDays
+                    : com.superagent.core.inbox.InboxSettings.retentionDays(settings.all(), retentionDays);
+            int n = events.deleteBefore(now.minus(Duration.ofDays(days)));
             if (n > 0) {
-                log.info("inbox: removed {} messages older than {} days", n, retentionDays);
+                log.info("inbox: removed {} messages older than {} days", n, days);
             }
         }
     }
@@ -182,6 +304,16 @@ public class InboxService implements SmartLifecycle {
      * pending; the window is then skipped for a while so a broken model setup doesn't retry every minute.
      */
     void runWindow(String owner, String type, EventPriority window) {
+        runWindow(owner, type, window, clock.get());
+    }
+
+    /**
+     * Processes one owner's pending messages of one priority as a batch. P1 waits until each conversation has been
+     * quiet for the company's window (default 30 minutes), so a discussion still going on is handled in one piece.
+     * Failures leave the messages pending; the window is then skipped for a while so a broken model setup doesn't
+     * retry every minute.
+     */
+    void runWindow(String owner, String type, EventPriority window, Instant now) {
         String key = owner + "/" + type + "/" + window;
         Instant blocked = failedUntil.get(key);
         if (blocked != null && Instant.now().isBefore(blocked)) {
@@ -193,6 +325,9 @@ public class InboxService implements SmartLifecycle {
                 return;
             }
             List<InboxEvent> batch = events.pending(owner, window, BATCH_LIMIT);
+            if (window == EventPriority.P1) {
+                batch = quietEnough(batch, now);
+            }
             if (batch.isEmpty()) {
                 return;
             }
@@ -225,6 +360,37 @@ public class InboxService implements SmartLifecycle {
 
     private void update(String owner, String type, UnaryOperator<EventSource> change) {
         sources.find(owner, type).ifPresent(cur -> sources.save(change.apply(cur)));
+    }
+
+    /**
+     * The P1 messages that may be handed over now: only those whose conversation has not received anything for the
+     * company's quiet window (default 30 minutes). A chat with a newer message keeps its older ones waiting, so the
+     * batch carries the whole discussion instead of its first half.
+     */
+    private List<InboxEvent> quietEnough(List<InboxEvent> batch, Instant now) {
+        Instant cutoff = now.minus(Duration.ofMinutes(quietMinutes()));
+        Map<String, Instant> latest = new HashMap<>();
+        for (InboxEvent e : batch) {
+            latest.merge(chatOf(e), e.receivedAt(), (a, b) -> a.isAfter(b) ? a : b);
+        }
+        return batch.stream().filter(e -> !latest.get(chatOf(e)).isAfter(cutoff)).toList();
+    }
+
+    private static String chatOf(InboxEvent e) {
+        return e.source() + "/" + (e.chatId() == null ? "" : e.chatId());
+    }
+
+    private int quietMinutes() {
+        return settings == null ? com.superagent.core.inbox.InboxSettings.DEFAULT_QUIET_MINUTES
+                : com.superagent.core.inbox.InboxSettings.quietMinutes(settings.all());
+    }
+
+    /** The company's digest time when an administrator set one; otherwise the source's own. */
+    private java.time.LocalTime digestAt(String perSource) {
+        Map<String, String> all = settings == null ? Map.of() : settings.all();
+        String saved = all.get(com.superagent.core.inbox.InboxSettings.DIGEST_TIME);
+        return saved == null || saved.isBlank() ? digestTime(perSource)
+                : com.superagent.core.inbox.InboxSettings.digestTime(all);
     }
 
     static ZoneId zone(String tz) {

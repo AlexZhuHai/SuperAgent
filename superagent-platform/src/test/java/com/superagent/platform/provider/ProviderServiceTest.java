@@ -5,6 +5,7 @@ import com.superagent.api.provider.ProviderModelDto;
 import com.superagent.core.provider.ModelProvider;
 import com.superagent.core.provider.ModelProviderStore;
 import com.superagent.core.provider.ProviderCatalog;
+import com.superagent.core.settings.SystemSettingStore;
 import com.superagent.core.chat.RunCredential;
 import com.superagent.runtime.cli.CliPaths;
 import org.junit.jupiter.api.Test;
@@ -23,6 +24,19 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class ProviderServiceTest {
+
+    @Test
+    void scheduledCheckWithoutCredentialDoesNotSelectAKeyOrCallTheModel() {
+        InMemoryStore store = new InMemoryStore();
+        CredentialService credentials = org.mockito.Mockito.mock(CredentialService.class);
+        FakeInference inference = new FakeInference();
+        ProviderService service = new ProviderService(store, new FakeProbe(true, true), new FakeFetcher(), inference, credentials);
+        ModelProvider provider = new ModelProvider("no-key", "codex", true, true, true, "1.2.3", null,
+                "ok", null, null, null, null, java.time.Instant.now(), java.time.Instant.now());
+        assertThat(service.refreshInference(provider)).isTrue();
+        assertThat(inference.calls).isZero();
+        org.mockito.Mockito.verify(credentials, org.mockito.Mockito.never()).current("codex");
+    }
 
     @Test
     void theSweepChecksAWorkingModelDailyAndBacksOffAFailingOne() {
@@ -45,6 +59,17 @@ class ProviderServiceTest {
             many = many.checked(false, "boom", t);
         }
         assertThat(ProviderService.dueForSweep(many, t.plus(java.time.Duration.ofHours(24)))).isTrue();   // capped at a day
+
+        // Checked by running the CLI itself (some 20K tokens each): a working model weekly, a failing one up to that.
+        java.time.Duration week = ProviderService.CLI_HEALTHY_RECHECK;
+        assertThat(ProviderService.dueForSweep(ok, t.plus(java.time.Duration.ofDays(3)), week)).isFalse();
+        assertThat(ProviderService.dueForSweep(ok, t.plus(java.time.Duration.ofDays(7)), week)).isTrue();
+        assertThat(ProviderService.dueForSweep(many, t.plus(java.time.Duration.ofDays(2)), week)).isFalse();
+        assertThat(ProviderInferenceProbe.checksThroughCli("codex", null)).isTrue();   // a subscription login
+        assertThat(ProviderInferenceProbe.checksThroughCli("codex",
+                new com.superagent.core.chat.RunCredential("c", null, "sk", true))).isFalse();
+        assertThat(ProviderInferenceProbe.checksThroughCli("gemini",
+                new com.superagent.core.chat.RunCredential("c", null, "sk", false))).isFalse();
 
         assertThat(thrice.checked(true, null, t).inferFailures()).isZero();       // one success clears the count
     }
@@ -75,6 +100,7 @@ class ProviderServiceTest {
         private final boolean installed;
         private final boolean authed;
         boolean claudeAuthed;
+        boolean unreachable; // no machine to run a check on (the Workers still connecting after a start)
         FakeProbe(boolean installed, boolean authed) {
             super(new CliPaths(System.getProperty("java.io.tmpdir") + "/sa-test-node"));
             this.installed = installed;
@@ -86,8 +112,12 @@ class ProviderServiceTest {
         @Override public Optional<String> version(Path binary, List<String> args) { return Optional.of("1.2.3"); }
         @Override public boolean looksAuthenticated(ProviderCatalog.Entry e) { return authed; }
         @Override public boolean codexLoggedIn() { return authed; }
-        @Override public boolean claudeLoggedIn() { return claudeAuthed; }
-        @Override public Optional<String> latestNpmVersion(String pkg) { return Optional.of("1.3.0"); }
+        @Override public boolean claudeLoggedIn() throws ProbeUnreachableException {
+            if (unreachable) {
+                throw new ProbeUnreachableException("no Worker connected");
+            }
+            return claudeAuthed;
+        }
     }
 
     /** Fetcher double: returns a fixed list, or fails when {@code error} is set. */
@@ -95,29 +125,16 @@ class ProviderServiceTest {
         List<ProviderModelDto> models = List.of(
                 new ProviderModelDto("gpt-6-sol", "GPT-6 Sol", List.of("low", "medium", "high"), "medium", "model", 400000, true));
         String error;
+        RunCredential lastCredential;
         FakeFetcher() { super(new FakeProbe(true, true), new MachineCredentials(Map.<String, String>of()::get,
                 Path.of(System.getProperty("java.io.tmpdir"), "sa-test-claude"),
                 Path.of(System.getProperty("java.io.tmpdir"), "sa-test-codex"))); }
         @Override public Result fetch(String key, RunCredential credential) throws IOException {
+            lastCredential = credential;
             if (error != null) {
                 throw new IOException(error);
             }
             return new Result(models, "fake");
-        }
-    }
-
-    /** Node double: a fixed version on this "machine" (null = none). */
-    private static final class FakeNode extends NodeRuntimeService {
-        final String version;
-        FakeNode(ProviderProbe probe, String version) {
-            super(new CliPaths(System.getProperty("java.io.tmpdir") + "/sa-test-node"), probe);
-            this.version = version;
-        }
-        @Override public Optional<String> version() { return Optional.ofNullable(version).map(v -> v.replace("v", "")); }
-        /** The automatic dependency install, as if the server can't reach nodejs.org. */
-        @Override String ensure(String minNode, InstallJob job) {
-            job.step("安装 Node.js");
-            return "自动安装 Node.js 失败：无法连接 nodejs.org";
         }
     }
 
@@ -138,14 +155,69 @@ class ProviderServiceTest {
         }
     }
 
-    /** Waits until no round of model checks is running for the provider (they run in the background). */
+    /**
+     * Waits until no round of model checks is running for the provider (they run in the background). The queue is
+     * drained first: a round queued a moment ago may not have started yet, and the next check would then collide
+     * with it and report "already running".
+     */
     private static void idle(ProviderService service, String id) {
+        service.awaitBackground();
+        // Wait until a check is not running and every model has a verdict, then a few quiet polls so a
+        // refreshModelsNow task queued on the lookup executor isn't still about to start.
+        int quiet = 0;
         for (int i = 0; i < 200; i++) {
-            if (service.detail(id).checkingSince() == null && service.detail(id).models().stream().allMatch(m -> m.inferStatus() != null)) {
-                return;
+            var detail = service.detail(id);
+            if (detail.checkingSince() == null && detail.models().stream().allMatch(m -> m.inferStatus() != null)) {
+                if (++quiet >= 3) {
+                    return;
+                }
+            } else {
+                quiet = 0;
             }
             try { Thread.sleep(25); } catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
         }
+    }
+
+    /** Force-rechecks until the sweep actually runs (not skipped as busy) and reports unreachable. */
+    private static boolean awaitUnreachable(ProviderService service, ModelProvider p) {
+        for (int i = 0; i < 50; i++) {
+            if (!service.refreshInference(p, true)) {
+                return true;
+            }
+            try { Thread.sleep(25); } catch (InterruptedException e) { Thread.currentThread().interrupt(); return false; }
+        }
+        return false;
+    }
+
+    @Test
+    void disabledProviderSkipsRefreshesAndCanBeEnabledAgain() {
+        InMemoryStore store = new InMemoryStore();
+        FakeInference inference = new FakeInference();
+        ProviderService service = service(store, new FakeProbe(true, true), new FakeFetcher(), inference);
+        String id = service.add("codex").id();
+        service.setEnabled(id, false);
+        ModelProvider disabled = store.findById(id).orElseThrow();
+        assertThat(disabled.enabled()).isFalse();
+        assertThat(service.refreshLocal(disabled)).isSameAs(disabled);
+        assertThat(service.refreshModels(disabled)).isSameAs(disabled);
+        assertThat(service.refreshInference(disabled)).isTrue();
+        assertThat(inference.calls).isZero();
+        assertThat(service.setEnabled(id, true).enabled()).isTrue();
+    }
+
+    @Test
+    void aDefaultOrBackupModelPreventsDisablingItsCli() {
+        InMemoryStore store = new InMemoryStore();
+        ProviderService service = service(store, new FakeProbe(true, true), new FakeFetcher());
+        String id = service.add("codex").id();
+        service.refreshModelsNow(id);
+        service.setSettings(new SystemSettingStore() {
+            @Override public Map<String, String> all() { return Map.of("agent.default-model", "gpt-6-sol"); }
+            @Override public void put(String key, String value) { }
+        });
+        assertThatThrownBy(() -> service.setEnabled(id, false))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("默认模型/备份模型在这个 CLI 上，先换掉再禁用");
     }
 
     private static ProviderService service(ModelProviderStore store, ProviderProbe probe, FakeFetcher fetcher) {
@@ -154,14 +226,11 @@ class ProviderServiceTest {
 
     private static ProviderService service(ModelProviderStore store, ProviderProbe probe, FakeFetcher fetcher,
                                            FakeInference inference) {
-        return new ProviderService(store, probe, fetcher, inference, new FakeNode(probe, "v24.11.0"), null);
+        return new ProviderService(store, probe, fetcher, inference, null);
     }
 
     @Test
     void semverComparison() {
-        assertThat(ProviderProbe.isNewer("2.1.10", "2.1.9")).isTrue();
-        assertThat(ProviderProbe.isNewer("2.1.9", "2.1.9")).isFalse();
-        assertThat(ProviderProbe.isNewer(null, "1.0.0")).isFalse();
         assertThat(ProviderProbe.semver("2.1.317 (Claude Code)")).contains("2.1.317");
         assertThat(ProviderProbe.semver("codex-cli 0.154.0")).contains("0.154.0");
     }
@@ -184,18 +253,14 @@ class ProviderServiceTest {
     }
 
     @Test
-    void statusReflectsAuthAndUpgrade() {
+    void statusReflectsAuth() {
         ProviderService noAuth = service(new InMemoryStore(), new FakeProbe(true, false), new FakeFetcher());
         assertThat(noAuth.add("codex").status()).isEqualTo("no_auth");
 
         InMemoryStore store = new InMemoryStore();
         ProviderService authed = service(store, new FakeProbe(true, true), new FakeFetcher());
         ProviderDto p = authed.add("claude");
-        ModelProvider row = store.findById(p.id()).orElseThrow();
-        authed.refreshLatest(row);
-        ModelProvider after = authed.refreshLocal(row);
-        assertThat(after.latestVersion()).isEqualTo("1.3.0");
-        assertThat(after.status()).isEqualTo("needs_upgrade");
+        assertThat(authed.refreshLocal(store.findById(p.id()).orElseThrow()).status()).isEqualTo("ok");
     }
 
     @Test
@@ -207,16 +272,95 @@ class ProviderServiceTest {
         org.mockito.Mockito.when(credentials.allowsCliLogin("codex")).thenReturn(true);
         org.mockito.Mockito.when(credentials.canChoose("codex")).thenReturn(true);
         org.mockito.Mockito.when(credentials.current("codex")).thenReturn(new CredentialService.Choice(null));
-        ProviderService service = new ProviderService(store, probe, new FakeFetcher(), inference,
-                new FakeNode(probe, "v24.11.0"), credentials);
-        ModelProvider p = new ModelProvider("codex-test", "codex", false, false, null, null,
+        ProviderService service = new ProviderService(store, probe, new FakeFetcher(), inference, credentials);
+        ModelProvider p = new ModelProvider("codex-test", "codex", true, false, false, null, null,
                 "no_auth", null, null, null, null, java.time.Instant.now(), java.time.Instant.now());
         store.save(p);
         assertThat(service.refreshLocal(p).canInfer()).isTrue();
         ModelProvider fetched = service.refreshModels(p);
         assertThat(fetched.modelsJson()).contains("gpt-6-sol");
+        assertThat(service.localLogins()).containsExactly(new ProviderService.LocalLogin("codex", true));
         service.refreshInference(fetched, true);
         assertThat(inference.calls).isGreaterThan(0);
+    }
+
+    @Test
+    void refreshingLocalCodexLoginModelsUsesItsSubscriptionInsteadOfAnOldKeyCache() {
+        InMemoryStore store = new InMemoryStore();
+        FakeFetcher fetcher = new FakeFetcher();
+        FakeInference inference = new FakeInference();
+        CredentialService credentials = org.mockito.Mockito.mock(CredentialService.class);
+        org.mockito.Mockito.when(credentials.allowsCliLogin("codex")).thenReturn(true);
+        org.mockito.Mockito.when(credentials.current("codex")).thenReturn(new CredentialService.Choice(null));
+        ProviderService service = new ProviderService(store, new FakeProbe(true, true), fetcher, inference, credentials);
+        ModelProvider provider = new ModelProvider("codex-local-login", "codex", true, true, true, "1.2.3", null,
+                "ok", null, null, null, null, java.time.Instant.now(), java.time.Instant.now());
+        store.save(provider);
+
+        service.refreshLocalLoginModelsNow();
+
+        assertThat(fetcher.lastCredential).isNull();
+        assertThat(service.detail(provider.id()).models()).extracting(ProviderModelDto::id).containsExactly("gpt-6-sol");
+        assertThat(service.detail(provider.id()).models()).singleElement()
+                .satisfies(model -> assertThat(model.canInfer()).isTrue());
+        assertThat(inference.calls).isEqualTo(1);
+    }
+
+    @Test
+    void workerReconnectionRefreshesLocalCodexAndReplacesOldFailure() throws Exception {
+        InMemoryStore store = new InMemoryStore();
+        FakeFetcher fetcher = new FakeFetcher();
+        FakeInference inference = new FakeInference();
+        ProviderProbe probe = org.mockito.Mockito.mock(ProviderProbe.class);
+        org.mockito.Mockito.when(probe.codexLoggedIn()).thenReturn(true);
+        CredentialService credentials = org.mockito.Mockito.mock(CredentialService.class);
+        org.mockito.Mockito.when(credentials.allowsCliLogin("codex")).thenReturn(true);
+        org.mockito.Mockito.when(credentials.current("codex")).thenReturn(new CredentialService.Choice(null));
+        ProviderService service = new ProviderService(store, probe, fetcher, inference, credentials);
+        var now = java.time.Instant.now();
+        ModelProvider provider = new ModelProvider("codex-worker", "codex", true, true, true, "1", null,
+                "ok", null, null, null, null, now, now);
+        store.save(provider);
+        ModelProvider old = service.refreshModels(provider);
+        service.markModelsUnavailable(old);
+        assertThat(service.detail(provider.id()).models()).singleElement().satisfies(m -> assertThat(m.canInfer()).isFalse());
+        org.mockito.Mockito.when(probe.codexLoggedIn())
+                .thenThrow(new ProbeUnreachableException("Worker offline")).thenReturn(true);
+        assertThat(service.refreshLocalLoginWhenReady()).isFalse();
+        assertThat(service.refreshLocalLoginWhenReady()).isTrue();
+        assertThat(service.detail(provider.id()).models()).singleElement().satisfies(m -> assertThat(m.canInfer()).isTrue());
+        assertThat(fetcher.lastCredential).isNull();
+        assertThat(inference.calls).isEqualTo(1);
+    }
+
+    @Test
+    void losingTheLastApiKeyMakesPreviouslyProbedModelsUnavailable() {
+        InMemoryStore store = new InMemoryStore();
+        CredentialService credentials = org.mockito.Mockito.mock(CredentialService.class);
+        org.mockito.Mockito.when(credentials.hasOwnKey("codex")).thenReturn(true);
+        org.mockito.Mockito.when(credentials.hasHealthyKey("codex")).thenReturn(true);
+        org.mockito.Mockito.when(credentials.canChoose("codex")).thenReturn(true);
+        org.mockito.Mockito.when(credentials.current("codex"))
+                .thenReturn(new CredentialService.Choice(new RunCredential("key", null, "secret", true)));
+        ProviderService service = new ProviderService(store, new FakeProbe(true, true), new FakeFetcher(), new FakeInference(), credentials);
+        ModelProvider provider = new ModelProvider("codex-key-loss", "codex", true, true, true, "1.2.3", null,
+                "ok", null, null, null, null, java.time.Instant.now(), java.time.Instant.now());
+        store.save(provider);
+
+        ModelProvider fetched = service.refreshModels(provider);
+        service.refreshInference(fetched, true);
+        idle(service, provider.id());
+        assertThat(service.detail(provider.id()).models()).singleElement().satisfies(m -> assertThat(m.canInfer()).isTrue());
+
+        org.mockito.Mockito.when(credentials.hasOwnKey("codex")).thenReturn(false);
+        org.mockito.Mockito.when(credentials.hasHealthyKey("codex")).thenReturn(false);
+        org.mockito.Mockito.when(credentials.canChoose("codex")).thenReturn(false);
+        service.refreshModels(store.findById(provider.id()).orElseThrow());
+
+        assertThat(service.detail(provider.id()).models()).singleElement().satisfies(m -> {
+            assertThat(m.canInfer()).isFalse();
+            assertThat(m.inferError()).isEqualTo("没有可用的 API Key");
+        });
     }
 
     @Test
@@ -226,14 +370,51 @@ class ProviderServiceTest {
         probe.claudeAuthed = true;
         CredentialService credentials = org.mockito.Mockito.mock(CredentialService.class);
         org.mockito.Mockito.when(credentials.allowsCliLogin("claude")).thenReturn(true);
-        ProviderService service = new ProviderService(store, probe, new FakeFetcher(), new FakeInference(),
-                new FakeNode(probe, "v24.11.0"), credentials);
-        ModelProvider p = new ModelProvider("claude-test", "claude", false, false, null, null,
+        ProviderService service = new ProviderService(store, probe, new FakeFetcher(), new FakeInference(), credentials);
+        ModelProvider p = new ModelProvider("claude-test", "claude", true, false, false, null, null,
                 "no_auth", null, null, null, null, java.time.Instant.now(), java.time.Instant.now());
         store.save(p);
         assertThat(service.refreshLocal(p).status()).isNotEqualTo("no_auth");
         probe.claudeAuthed = false;
         assertThat(service.refreshLocal(p).status()).isEqualTo("no_auth");
+    }
+
+    @Test
+    void canAuthenticateReusesTheLoginProbeButStatusRefreshAsksAfresh() {
+        InMemoryStore store = new InMemoryStore();
+        FakeProbe probe = new FakeProbe(true, false);
+        probe.claudeAuthed = true;
+        CredentialService credentials = org.mockito.Mockito.mock(CredentialService.class);
+        org.mockito.Mockito.when(credentials.allowsCliLogin("claude")).thenReturn(true);
+        ProviderService service = new ProviderService(store, probe, new FakeFetcher(), new FakeInference(), credentials);
+
+        assertThat(service.canAuthenticate("claude")).isTrue();
+        probe.claudeAuthed = false;
+        assertThat(service.canAuthenticate("claude")).isTrue(); // still the answer from moments ago
+    }
+
+    /** Right after a start no Worker is there to check on: that isn't "not signed in", and isn't kept as an answer. */
+    @Test
+    void aLoginThatCantBeCheckedNowKeepsTheLastStatusAndIsAskedAgain() {
+        InMemoryStore store = new InMemoryStore();
+        FakeProbe probe = new FakeProbe(true, false);
+        probe.claudeAuthed = true;
+        CredentialService credentials = org.mockito.Mockito.mock(CredentialService.class);
+        org.mockito.Mockito.when(credentials.allowsCliLogin("claude")).thenReturn(true);
+        // add() lists models on a background thread; unstubbed, the mock's null Choice threw there.
+        org.mockito.Mockito.when(credentials.current("claude")).thenReturn(new CredentialService.Choice(null));
+        ProviderService before =new ProviderService(store, probe, new FakeFetcher(), new FakeInference(), credentials);
+        String id = before.add("claude").id();
+        before.refreshLocal(store.findById(id).orElseThrow());
+        assertThat(store.findByKey("claude").orElseThrow().status()).isEqualTo("ok");
+
+        probe.unreachable = true; // restarted: the Workers aren't back yet
+        ProviderService after = new ProviderService(store, probe, new FakeFetcher(), new FakeInference(), credentials);
+        assertThat(after.canAuthenticate("claude")).isTrue(); // as last checked
+
+        probe.unreachable = false;
+        probe.claudeAuthed = false;
+        assertThat(after.canAuthenticate("claude")).isFalse(); // asked again once it can be, not a cached guess
     }
 
     @Test
@@ -284,10 +465,10 @@ class ProviderServiceTest {
         assertThat(service.canInfer("claude", "claude-good")).isTrue();
 
         // A sweep that can't reach the gateway is no verdict on the models: they keep their status, and the
-        // caller is told to retry soon.
-        idle(service, id); // the list refresh above started a round of its own
+        // caller is told to retry soon. Retry: a list-refresh background round may still hold the per-CLI lock.
+        idle(service, id);
         inference.offline = true;
-        assertThat(service.refreshInference(store.findById(id).orElseThrow(), true)).isFalse();
+        assertThat(awaitUnreachable(service, store.findById(id).orElseThrow())).isTrue();
         assertThat(service.canInfer("claude", "claude-good")).isTrue();
         assertThat(service.canInfer("claude", "claude-listed-only")).isFalse();
         inference.offline = false;
@@ -325,43 +506,12 @@ class ProviderServiceTest {
         assertThat(inference.calls).isEqualTo(calls);
         assertThat(service.canInfer("claude", "claude-a")).isTrue();
 
-        // A model that appears on the list is checked right away, the others are left alone.
+        // A manual Refresh means inspect the complete current list, including a model that was checked moments ago.
         fetcher.models = List.of(new ProviderModelDto("claude-a", null, List.of(), null, "none", null, true),
                 new ProviderModelDto("claude-b", null, List.of(), null, "none", null, true));
         service.refreshModelsNow(id);
         idle(service, id);
         assertThat(service.canInfer("claude", "claude-b")).isTrue();
-        assertThat(inference.calls).isEqualTo(calls + 1);
-    }
-
-    @Test
-    void minimaxInstallRequiresRecentEnoughNodeEvenWhenSupported() throws InterruptedException {
-        InMemoryStore store = new InMemoryStore();
-        FakeProbe probe = new FakeProbe(true, false);
-        ProviderService service = new ProviderService(store, probe, new FakeFetcher(), new FakeInference(),
-                new FakeNode(probe, "v20.11.0"), null);
-        ProviderDto minimax = service.add("minimax");
-        assertThat(minimax.installable()).isTrue();
-        assertThat(minimax.supported()).isTrue();
-        assertThat(minimax.status()).isEqualTo("no_auth"); // supported, installed in fake probe, but no key yet
-        assertThat(minimax.models()).isEmpty();
-
-        // MiniMax Code needs Node ≥ 22.19: its install first installs Node; when that fails the row says why
-        // and the CLI install isn't attempted.
-        assertThat(service.install(minimax.id()).status()).isEqualTo("installing");
-        ProviderDto after = service.detail(minimax.id());
-        for (int i = 0; i < 100 && "installing".equals(after.status()); i++) {
-            Thread.sleep(20);
-            after = service.detail(minimax.id());
-        }
-        assertThat(after.status()).isNotEqualTo("installing");
-        assertThat(after.message()).contains("Node.js").contains("nodejs.org");
-        // The page can show what happened, step by step, not just a status that stopped changing.
-        assertThat(after.hasInstallLog()).isTrue();
-        var installLog = service.installLog(minimax.id());
-        assertThat(installLog.running()).isFalse();
-        assertThat(installLog.error()).contains("nodejs.org");
-        assertThat(installLog.lines()).anyMatch(l -> l.contains("安装 Node.js")).last().asString().startsWith("✗");
-        assertThat(after.installCommand()).isEqualTo("npm install -g @minimax-ai/code@latest --no-fund --no-audit");
+        assertThat(inference.calls).isEqualTo(calls + 2);
     }
 }

@@ -18,8 +18,180 @@ import static org.assertj.core.api.Assertions.assertThat;
 /** Verifies the Codex wire mapping against lines captured from {@code codex exec --json}. */
 class CodexCliAgentRunnerTest {
 
+    @Test
+    void compactChatKeepsLoginAndScopedMcpWithoutTaskTooling(@TempDir Path home) throws Exception {
+        var runner = new CodexCliAgentRunner("codex", 600);
+        var chat = new AgentRunRequest("s", null, "/w", "hi", "model",
+                List.of("mcp__superagent__internal"), false,
+                "{\"mcpServers\":{\"superagent\":{\"url\":\"http://localhost/mcp\"}}}", null);
+        Files.writeString(home.resolve("config.toml"), "[mcp_servers.host]\ncommand='host'\n"
+                + "[mcp_servers.\"superagent\"]\nurl='http://old'\n[mcp_servers.'other-server'.env]\nX='y'\n");
+        var cmd = runner.buildCommand(chat, null);
+        CodexCliAgentRunner.disableHostMcp(cmd, home, chat);
+        assertThat(cmd).contains("features.multi_agent=false", "features.plugins=false",
+                "features.browser_use=false", "skills.include_instructions=false", "features.shell_tool=false",
+                "mcp_servers.host.enabled=false", "mcp_servers.other-server.enabled=false")
+                .doesNotContain("--ignore-user-config", "--ignore-rules", "mcp_servers.superagent.enabled=false");
+        var task = new AgentRunRequest("task", null, "/w", "work", "model", List.of("Bash"), false, null, null);
+        assertThat(runner.buildCommand(task, null)).doesNotContain("features.shell_tool=false",
+                "features.plugins=false", "skills.include_instructions=false");
+    }
+
+    /** A resumed thread with no running total kept: still resumed (no re-read of the context), report skipped, counted. */
+    @Test
+    void aResumedThreadWithoutBaselineIsResumedAndItsTokenReportIsSkippedOnTheRecord(@TempDir Path dir) throws Exception {
+        com.superagent.core.tenant.TenantContext.run("c1", () -> {
+            try {
+            String thread = java.util.UUID.randomUUID().toString();
+            String session = "codex-nobase-" + java.util.UUID.randomUUID();
+            CliSessions.save(session, "codex", thread);
+            Path log = dir.resolve("calls.log");
+            Path fake = dir.resolve("codex");
+            Files.writeString(fake, String.join("\n", "#!/bin/sh", "echo \"$*\" >> '" + log + "'", "cat >/dev/null",
+                    "echo '{\"type\":\"thread.started\",\"thread_id\":\"" + thread + "\"}'",
+                    "echo '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":500,\"cached_input_tokens\":100,"
+                            + "\"output_tokens\":50,\"reasoning_output_tokens\":0}}'", ""));
+            fake.toFile().setExecutable(true);
+            long before = CodexCliAgentRunner.noBaselineSkips();
+
+            List<com.superagent.core.chat.AgentEvent> events = new java.util.ArrayList<>();
+            new CodexCliAgentRunner(fake.toString(), 30).run(
+                    new AgentRunRequest(session, session, dir.toString(), "go on", null, List.of(), false, null, null),
+                    events::add, new Cancellation());
+
+            assertThat(Files.readString(log)).contains("resume " + thread);
+            assertThat(events).extracting(com.superagent.core.chat.AgentEvent::type).doesNotContain(AgentEventType.TOKENS);
+            assertThat(events).anyMatch(e -> e.type() == AgentEventType.SYSTEM && e.payload().contains("基线"));
+            assertThat(CodexCliAgentRunner.noBaselineSkips()).isEqualTo(before + 1);
+            assertThat(CliSessions.find(session, "codex-total")).isPresent(); // the next run has a baseline
+
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        });
+    }
+
+    @Test
+    void hostMcpOverridesParseInInstalledCodex(@TempDir Path home) throws Exception {
+        String cli = installedCodex();
+        org.junit.jupiter.api.Assumptions.assumeTrue(cli != null, "Codex CLI is optional in CI");
+        Files.writeString(home.resolve("config.toml"), "[mcp_servers.\"node_repl\"]\ncommand='unused'\n"
+                + "[mcp_servers.'other-server']\nurl='http://localhost/mcp'\n");
+        var request = new AgentRunRequest("s", null, home.toString(), "hi", null,
+                List.of("mcp__superagent__internal"), false, null, null);
+        var cmd = new java.util.ArrayList<String>(List.of(cli));
+        CodexCliAgentRunner.disableHostMcp(cmd, home, request);
+        cmd.addAll(List.of("mcp", "get", "node_repl", "--json"));
+        var builder = new ProcessBuilder(cmd).redirectErrorStream(true);
+        builder.environment().put("CODEX_HOME", home.toString());
+        var process = builder.start();
+        try {
+            assertThat(process.waitFor(15, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            String output = new String(process.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+            assertThat(process.exitValue()).as(output).isZero();
+            assertThat(output).contains("\"enabled\": false", "\"command\": \"unused\"");
+        } finally {
+            process.destroyForcibly();
+        }
+    }
+
+    private static String installedCodex() {
+        // Match CliPaths: prefer the server's managed install over an older global PATH version.
+        for (Path root : List.of(Path.of(".."), Path.of("."))) {
+            Path managed = root.resolve("superagent-server/data/runtime/node/current/bin/codex").toAbsolutePath().normalize();
+            if (Files.isExecutable(managed)) return managed.toString();
+        }
+        return java.util.Arrays.stream(System.getenv().getOrDefault("PATH", "").split(java.io.File.pathSeparator))
+                .map(p -> Path.of(p, "codex")).filter(Files::isExecutable).map(Path::toString).findFirst().orElse(null);
+    }
+
+    @Test
+    void installedCodexRendersChatWithoutCollaborationSleepOrResearchTools(@TempDir Path home) throws Exception {
+        assertLeanPrompt(home, false);
+    }
+
+    @Test
+    void installedCodexRendersBackgroundTextWithoutHostSkillsOrAgentTools(@TempDir Path home) throws Exception {
+        assertLeanPrompt(home, true);
+    }
+
+    private void assertLeanPrompt(Path home, boolean textOnly) throws Exception {
+        String cli = installedCodex();
+        org.junit.jupiter.api.Assumptions.assumeTrue(cli != null, "Codex CLI is optional in CI");
+        var help = new ProcessBuilder(cli, "debug", "--help").redirectErrorStream(true).start();
+        assertThat(help.waitFor(15, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        String supported = new String(help.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        org.junit.jupiter.api.Assumptions.assumeTrue(supported.contains("prompt-input"), "Requires prompt-input debug support");
+        var request = new AgentRunRequest("s", null, home.toString(), "hi", null,
+                List.of("mcp__superagent__internal"), false, null, null);
+        if (textOnly) request = request.asTextOnly();
+        Path instructions = null;
+        if (textOnly) { // what the machine running it stages as ${run}/text-instructions.txt
+            instructions = home.resolve("text-instructions.txt");
+            Files.writeString(instructions, CodexCliAgentRunner.TEXT_INSTRUCTIONS);
+        }
+        Files.writeString(home.resolve("config.toml"), "developer_instructions='KEEP_BACKGROUND_POLICY_MARKER'\n");
+        var rendered = new java.util.ArrayList<String>(List.of(cli));
+        List<String> run = new CodexCliAgentRunner(cli, 30).buildCommand(request, null, instructions);
+        // Use the exact generated config overrides, but render locally instead of sending an inference request.
+        for (int i = 0; i < run.size() - 1; i++) {
+            if (run.get(i).equals("-c")) rendered.addAll(List.of("-c", run.get(++i)));
+        }
+        rendered.addAll(List.of("debug", "prompt-input", "hi"));
+        // stdout is the JSON; a warning the CLI prints (on stderr) mustn't land in it.
+        var builder = new ProcessBuilder(rendered).directory(home.toFile());
+        builder.environment().put("CODEX_HOME", home.toString());
+        var process = builder.start();
+        // Consume while running: tool definitions can exceed the pipe buffer.
+        var output = new java.io.ByteArrayOutputStream();
+        var errors = new java.io.ByteArrayOutputStream();
+        Thread reader = Thread.ofPlatform().start(() -> {
+            try { process.getInputStream().transferTo(output); }
+            catch (java.io.IOException e) { throw new java.io.UncheckedIOException(e); }
+        });
+        Thread errReader = Thread.ofPlatform().start(() -> {
+            try { process.getErrorStream().transferTo(errors); }
+            catch (java.io.IOException e) { throw new java.io.UncheckedIOException(e); }
+        });
+        try {
+            assertThat(process.waitFor(15, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            reader.join(2000);
+            errReader.join(2000);
+            String text = output.toString(java.nio.charset.StandardCharsets.UTF_8);
+            assertThat(process.exitValue()).as(errors.toString(java.nio.charset.StandardCharsets.UTF_8)).isZero();
+            var input = new com.fasterxml.jackson.databind.ObjectMapper().readTree(text);
+            var names = new java.util.ArrayList<String>();
+            for (var item : input) for (var tool : item.path("tools")) names.add(tool.path("name").asText());
+            assertThat(names).doesNotContain("collaboration", "clock");
+            assertThat(text).doesNotContain("### `web__run`", "### `create_goal`", "### `view_image`");
+            assertThat(text).contains("KEEP_BACKGROUND_POLICY_MARKER");
+            if (textOnly) {
+                assertThat(text).contains("You transform supplied text.")
+                        .doesNotContain("You are Codex, an agent", "<environment_context>");
+            }
+        } finally {
+            process.destroyForcibly();
+            if (instructions != null) Files.deleteIfExists(instructions);
+        }
+    }
+
     private static List<AgentEventType> types(List<CodexStreamParser.ParsedEvent> events) {
         return events.stream().map(CodexStreamParser.ParsedEvent::type).toList();
+    }
+
+    @Test
+    void completedTurnDoesNotWaitForTheCliToExit(@TempDir Path dir) throws Exception {
+        Path fake = dir.resolve("fake-codex");
+        Files.writeString(fake, "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"done\"}}' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}'\nsleep 8\n");
+        fake.toFile().setExecutable(true);
+        var events = new java.util.concurrent.CopyOnWriteArrayList<com.superagent.core.chat.AgentEvent>();
+        long start = System.nanoTime();
+        new CodexCliAgentRunner(fake.toString(), 30).run(
+                new AgentRunRequest("s1", null, dir.toString(), "hello", "test-model", List.of(), false, null, null),
+                events::add, new Cancellation());
+        assertThat(java.time.Duration.ofNanos(System.nanoTime() - start)).isLessThan(java.time.Duration.ofSeconds(4));
+        assertThat(events).extracting(com.superagent.core.chat.AgentEvent::type).contains(AgentEventType.RESULT, AgentEventType.TOKENS);
+        assertThat(events).extracting(com.superagent.core.chat.AgentEvent::type).doesNotContain(AgentEventType.ERROR);
     }
 
     @Test
@@ -66,7 +238,11 @@ class CodexCliAgentRunnerTest {
         AgentRunRequest req = new AgentRunRequest("s1", null, "/w", "hi", null, List.of(), false, null, null)
                 .withCredential(new RunCredential("c1", "https://relay.example/v1", "sk-relay-key", false));
         List<String> cmd = runner.buildCommand(req, null);
-        assertThat(cmd).containsSubsequence("-c", "model_provider=\"openai\"", "-c", "openai_base_url=\"https://relay.example/v1\"");
+        // A provider of the run's own, with the WebSocket transport off: gateways that don't take it answer 405.
+        assertThat(cmd).containsSubsequence("-c", "model_provider=\"superagent\"",
+                "-c", "model_providers.superagent.base_url=\"https://relay.example/v1\"",
+                "-c", "model_providers.superagent.env_key=\"OPENAI_API_KEY\"",
+                "-c", "model_providers.superagent.supports_websockets=false");
         assertThat(String.join(" ", cmd)).doesNotContain("sk-relay-key");
     }
 

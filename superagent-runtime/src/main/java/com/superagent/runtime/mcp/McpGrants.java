@@ -22,7 +22,6 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.file.Files;
-import java.nio.file.Path;
 import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
@@ -50,18 +49,48 @@ public class McpGrants {
 
     public enum Kind { CHAT, TASK, SUPER }
 
+    /** The file MCP of the Worker a run is on (v0.4 §3): {@code file_pull}, {@code file_push}; same token. */
+    public static final String FILES_SERVER = "superagent_files";
+
     /**
      * What a token stands for. {@code taskId} is set for task grants; {@code agentId}, {@code sessionId} and
      * {@code messageId} (the reply being written) for chats with an agent.
      */
     public record Grant(String token, Kind kind, String owner, String taskId, String agentId, String sessionId,
-                        String messageId, Path workspace) {
+                        String messageId, com.superagent.core.workspace.WorkspaceRef workspace,
+                        /** Tool names or name prefixes this run may see; null: every tool of its kind. */
+                        java.util.Set<String> tools) {
+
+        public Grant(String token, Kind kind, String owner, String taskId, String agentId, String sessionId,
+                     String messageId, com.superagent.core.workspace.WorkspaceRef workspace) {
+            this(token, kind, owner, taskId, agentId, sessionId, messageId, workspace, null);
+        }
+
+        /** Whether {@code name} is one this run was given: its exact name or a prefix in the set. */
+        public boolean offers(String name) {
+            if (tools == null) {
+                return true;
+            }
+            for (String t : tools) {
+                if (name.equals(t) || name.startsWith(t)) {
+                    return true;
+                }
+            }
+            return false;
+        }
     }
 
     /** SuperAgent's inbox tools as the Claude CLI sees them (server "superagent"), for its round allowlist. */
     public static final List<String> INBOX_TOOLS = List.of(
             "mcp__superagent__inbox_search", "mcp__superagent__inbox_add_todo", "mcp__superagent__inbox_notify",
-            "mcp__superagent__inbox_mark", "mcp__superagent__todo_list", "mcp__superagent__todo_update");
+            "mcp__superagent__inbox_mark", "mcp__superagent__todo_list", "mcp__superagent__todo_update",
+            "mcp__superagent__todo_to_requirement");
+
+    /** The requirement space, as the Claude CLI sees it. */
+    public static final List<String> REQUIREMENT_TOOLS = List.of(
+            "mcp__superagent__requirement_list", "mcp__superagent__requirement_get", "mcp__superagent__requirement_create",
+            "mcp__superagent__requirement_update", "mcp__superagent__requirement_transition",
+            "mcp__superagent__requirement_ask", "mcp__superagent__requirement_note");
 
     /** Finding files and keeping the user's folders in order, as the Claude CLI sees them. */
     public static final List<String> FOLDER_TOOLS = List.of(
@@ -69,10 +98,15 @@ public class McpGrants {
             "mcp__superagent__file_create_folder", "mcp__superagent__file_rename_folder",
             "mcp__superagent__file_move_folder", "mcp__superagent__file_delete_folder");
 
-    /** What does the work: delivering results, and fetching a file from Files to work on, plus the above. */
+    /**
+     * What does the work: delivering results, and fetching a file from Files to work on, plus the above. Files go into
+     * and out of a run's workspace only through its Worker's own file MCP (v0.4 §3), never through this server.
+     */
     public static final List<String> FILE_TOOLS = java.util.stream.Stream.concat(java.util.stream.Stream.of(
-            "mcp__superagent__file_write", "mcp__superagent__file_save", "mcp__superagent__file_list",
-            "mcp__superagent__file_get"), FOLDER_TOOLS.stream()).toList();
+            "mcp__superagent__file_write", "mcp__superagent__file_list",
+            "mcp__superagent__file_read", "mcp__" + FILES_SERVER + "__file_pull",
+            "mcp__" + FILES_SERVER + "__file_push"),
+            FOLDER_TOOLS.stream()).toList();
 
     /** The SuperAgent's chat manages any file its user can see, but delegates making new ones. */
     public static final List<String> SUPER_FILE_TOOLS = java.util.stream.Stream.concat(FOLDER_TOOLS.stream(), java.util.stream.Stream.of(
@@ -125,8 +159,15 @@ public class McpGrants {
     public static final List<String> SETTLE_TOOLS = List.of("mcp__superagent__project_context_read",
             "mcp__superagent__project_memory_write", "mcp__superagent__project_update", "mcp__superagent__agent_memory_write");
 
+    /** Agents handing work to one another (orchestrator.AgentHandoffMcpTools): chats only, never tasks. */
+    public static final List<String> HANDOFF_TOOLS = List.of("mcp__superagent__agent_list", "mcp__superagent__agent_handoff");
+
+    /** Work types (worktypes.WorkTypeMcpTools): seeing, making and changing them in a chat. */
+    public static final List<String> WORKTYPE_TOOLS = List.of("mcp__superagent__worktype_list", "mcp__superagent__worktype_get",
+            "mcp__superagent__worktype_save");
+
     public static final List<String> WORK_TOOLS = java.util.stream.Stream.of(FILE_TOOLS, SKILL_TOOLS, DOC_TOOLS, HISTORY_TOOLS,
-                    MEDIA_TOOLS, SETTLE_TOOLS)
+                    MEDIA_TOOLS, SETTLE_TOOLS, WORKTYPE_TOOLS)
             .flatMap(List::stream).toList();
 
     /**
@@ -134,12 +175,13 @@ public class McpGrants {
      * Without it a model writes the result into its workspace (or only into the reply) and the user never gets it.
      */
     public static final String FILES_HINT = "【交付规则】用户要的成果是一份东西（文章、讲义、报告、方案、文案、代码文件、图片、视频、PPT 等）时，"
-            + "必须用 mcp__superagent__file_write（文本内容）或 mcp__superagent__file_save（工作区里生成的文件）交付，"
+            + "必须用 mcp__superagent__file_write（文本内容）或 file_push（工作区里生成的文件，二进制和大文件也行）交付，"
             + "用户会在「文件」里看到它，对话里也会出现文件卡片。不要用内置的 Write 工具写成交付物，也不要只把全文贴在回复里——那样用户拿不到文件。"
             + "修改之前交付过的文件：先用 file_list 找到它，再带 replace_id 覆盖，不要另存一份。交付后回复里简要说明内容并提文件名，不要贴路径。"
             + "交付时带上 tags（1~3 个内容主题标签，优先复用 file_list 里已在用的标签），方便用户按主题找文件。"
             + "用户说了放哪个目录就带上 folder（file_list 会列出已有目录）；没说就不填，系统会自动归档。"
-            + "任务说明里给了文件 id 时，用 file_get 把它取到工作区再处理。用户要整理文件时，用 file_find 查找他能看到的文件，用 file_move 和 file_folders、file_create_folder 等目录工具操作；只有他明确要求才新建或删除目录。"
+            + "工作区随时会被清空：交付给用户的东西必须用 file_write 或 file_push 交回，不要只留在本地；要用的文件随时可以再取。"
+            + "任务说明或消息里给了文件 id 时，用 file_pull 把它取到工作区再处理（文本文件也可以用 file_read 直接读）。用户要整理文件时，用 file_find 查找他能看到的文件，用 file_move 和 file_folders、file_create_folder 等目录工具操作；只有他明确要求才新建或删除目录。"
             + "只是闲聊、回答问题、给简短建议时直接回复即可，不必建文件。";
 
     /**
@@ -150,6 +192,16 @@ public class McpGrants {
             + "以后对你有用的（项目理解、用户偏好、工作约定、踩过的坑）用 agent_memory_write 记进你自己的记忆；"
             + "在对话里，用户对你的职责或做事方式有了明确的新要求，用 agent_update 更新你的人设。"
             + "写完在回复里用一两句话说明改了什么。闲聊和一次性的问答不用沉淀。";
+
+    /**
+     * Told to every chat and task run with tools: each tool call re-reads the whole conversation, so the number of
+     * calls and the size of what they bring back are what a run costs.
+     */
+    public static final String WORK_HINT = "【省调用规则】每调用一次工具，模型都要把整段对话重读一遍，调用次数和工具输出的长度就是花费：\n"
+            + "- 要等的命令（构建、全量测试、启动服务）跑一次、等它结束再看结果；不要用 sleep 再反复 tail、ps、curl 去轮询；\n"
+            + "- 只跑和这次改动相关的测试，不要反复跑全量构建或全量测试；\n"
+            + "- 找代码先用 grep 定位，只读需要的那几段；读过、没改过的文件不要重读；命令输出用 tail、grep 过滤后再看；\n"
+            + "- 活儿很大（要改很多文件、要跑很久）时，在对话里先停下，建议用户建成任务来做。";
 
     /** Whether agents can reach {@link #selfUrl()}: unchecked until startup's self-check, then ok or error. */
     public record SelfStatus(String state, String error, Instant checkedAt) {
@@ -162,6 +214,8 @@ public class McpGrants {
     private final Map<String, String> companies = new ConcurrentHashMap<>();
     /** A CLI kept running between turns holds the token it started with: during a turn it stands for that turn's. */
     private final Map<String, String> standIns = new ConcurrentHashMap<>();
+    /** The same for a CLI taken back after a restart, by the hash of the token it holds. */
+    private final Map<String, String> adopted = new ConcurrentHashMap<>();
     private final SecureRandom random = new SecureRandom();
     private final ObjectMapper mapper = new ObjectMapper();
     /** Set explicitly (a proxy, another host); otherwise found from the port the server actually listens on. */
@@ -214,7 +268,7 @@ public class McpGrants {
         Thread t = new Thread(() -> {
             // A ping touches no company's data; the grant still needs one.
             Grant probe = TenantContext.call(Company.DEFAULT_ID,
-                    () -> open(Kind.CHAT, "__selfcheck__", null, null, null, null, null));
+                    () -> open(Kind.CHAT, "__selfcheck__", null, null, null, null, null, null));
             try {
                 HttpRequest req = HttpRequest.newBuilder(URI.create(selfUrl)).timeout(Duration.ofSeconds(10))
                         .header("Content-Type", "application/json").header("Authorization", "Bearer " + probe.token())
@@ -248,7 +302,14 @@ public class McpGrants {
     }
 
     public Grant openChat(String owner, String agentId, String sessionId, String messageId, String workspaceDir) {
-        return open(Kind.CHAT, owner, null, agentId, sessionId, messageId, workspaceDir == null ? null : Path.of(workspaceDir));
+        return openChat(owner, agentId, sessionId, messageId, workspaceDir, null);
+    }
+
+    /** {@code tools}: what this turn may use (names or prefixes); null: every chat tool. */
+    public Grant openChat(String owner, String agentId, String sessionId, String messageId, String workspaceDir,
+                          java.util.Set<String> tools) {
+        return open(Kind.CHAT, owner, null, agentId, sessionId, messageId,
+                com.superagent.core.workspace.WorkspaceRef.of(workspaceDir), tools);
     }
 
     /** A SuperAgent round for {@code owner}; {@code agentId} is that user's SuperAgent. */
@@ -258,18 +319,25 @@ public class McpGrants {
 
     /** A SuperAgent chat turn: its session and reply, so what it proposes (an invitation) shows under that reply. */
     public Grant openSuper(String owner, String agentId, String sessionId, String messageId, String workspaceDir) {
-        return open(Kind.SUPER, owner, null, agentId, sessionId, messageId, workspaceDir == null ? null : Path.of(workspaceDir));
+        return openSuper(owner, agentId, sessionId, messageId, workspaceDir, null);
+    }
+
+    /** {@code tools}: what this turn may use (names or prefixes); null: every tool a SuperAgent has. */
+    public Grant openSuper(String owner, String agentId, String sessionId, String messageId, String workspaceDir,
+                           java.util.Set<String> tools) {
+        return open(Kind.SUPER, owner, null, agentId, sessionId, messageId,
+                com.superagent.core.workspace.WorkspaceRef.of(workspaceDir), tools);
     }
 
     public Grant openTask(String owner, String taskId, String workspaceDir) {
-        return open(Kind.TASK, owner, taskId, null, null, null, Path.of(workspaceDir));
+        return open(Kind.TASK, owner, taskId, null, null, null, com.superagent.core.workspace.WorkspaceRef.of(workspaceDir), null);
     }
 
     private Grant open(Kind kind, String owner, String taskId, String agentId, String sessionId, String messageId,
-                       Path workspace) {
+                       com.superagent.core.workspace.WorkspaceRef workspace, java.util.Set<String> tools) {
         byte[] bytes = new byte[24];
         random.nextBytes(bytes);
-        Grant grant = new Grant(HexFormat.of().formatHex(bytes), kind, owner, taskId, agentId, sessionId, messageId, workspace);
+        Grant grant = new Grant(HexFormat.of().formatHex(bytes), kind, owner, taskId, agentId, sessionId, messageId, workspace, tools);
         companies.put(grant.token(), TenantContext.require());
         grants.put(grant.token(), grant);
         return grant;
@@ -289,6 +357,9 @@ public class McpGrants {
         Grant grant = grants.get(token);
         if (grant == null) {
             String current = standIns.get(token);
+            if (current == null && !adopted.isEmpty()) {
+                current = adopted.get(com.superagent.core.process.RunAdoption.hash(token));
+            }
             grant = current == null ? null : grants.get(current);
         }
         return Optional.ofNullable(grant);
@@ -306,6 +377,22 @@ public class McpGrants {
 
     public void release(String standing) {
         standIns.remove(standing);
+    }
+
+    /**
+     * A CLI taken back after a restart holds the token it started with, kept only as {@code standingHash}: it stands
+     * for {@code current} (this turn's grant) until {@link #releaseAdopted}.
+     */
+    public void standInAdopted(String standingHash, String current) {
+        if (standingHash != null) {
+            adopted.put(standingHash, current);
+        }
+    }
+
+    public void releaseAdopted(String standingHash) {
+        if (standingHash != null) {
+            adopted.remove(standingHash);
+        }
     }
 
     /** The bearer token for SuperAgent's own server in an {@code --mcp-config} JSON, or null. */
@@ -338,6 +425,10 @@ public class McpGrants {
         server.put("type", "http");
         server.put("url", selfUrl);
         server.putObject("headers").put("Authorization", "Bearer " + grant.token());
+        ObjectNode files = ((ObjectNode) root.get("mcpServers")).putObject(FILES_SERVER);
+        files.put("type", "http");
+        files.put("url", com.superagent.core.process.Placeholders.FILES_MCP);
+        files.putObject("headers").put("Authorization", "Bearer " + grant.token());
         return root.toString();
     }
 
@@ -380,31 +471,5 @@ public class McpGrants {
         return root.toString();
     }
 
-    /**
-     * A file inside a task grant's workspace, given relative to it (or absolute within it). Compared by
-     * real path, so a symlink in the workspace can't hand out a file from elsewhere on the host.
-     */
-    public Path workspaceFile(Grant grant, String file) {
-        if (grant.workspace() == null) {
-            throw new IllegalArgumentException("This run has no workspace");
-        }
-        if (file == null || file.isBlank()) {
-            throw new IllegalArgumentException("file is required");
-        }
-        try {
-            Path workspace = grant.workspace().toRealPath();
-            Path requested = Path.of(file.strip());
-            Path candidate = requested.isAbsolute() ? requested : workspace.resolve(requested);
-            if (!Files.exists(candidate)) {
-                throw new IllegalArgumentException("No such file in the task workspace: " + file);
-            }
-            Path real = candidate.toRealPath();
-            if (!real.startsWith(workspace) || !Files.isRegularFile(real)) {
-                throw new IllegalArgumentException("Not a file in the task workspace: " + file);
-            }
-            return real;
-        } catch (IOException e) {
-            throw new IllegalArgumentException("Cannot read " + file + ": " + e.getMessage());
-        }
-    }
+
 }

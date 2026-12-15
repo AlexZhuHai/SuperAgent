@@ -1,0 +1,806 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>运行时隔离</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<style>
+/* Layout: one reading column; the two figures break out to a wide canvas that scrolls sideways on phones.
+   Palette follows the product UI: neutral greys with the logo blue, used only for what this architecture adds. */
+:root {
+  --paper: #f6f7f9;
+  --surface: #ffffff;
+  --ink: #14171d;
+  --muted: #5a606c;
+  --line: #dde0e6;
+  --line-strong: #b9bec8;
+  --brand: #2457f5;
+  --brand-ink: #1a3fb8;
+  --brand-soft: #e9effe;
+  --brand-line: #a9bdf8;
+  --trust-hi: #f0f4fe;
+  --trust-mid: #f0f1f4;
+  --trust-low: #fff5ea;
+  --trust-low-line: #d99a55;
+
+  --font-ui: "IBM Plex Sans", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --paper: #0f1115;
+    --surface: #171a20;
+    --ink: #e7e9ee;
+    --muted: #9aa1ad;
+    --line: #2a2f38;
+    --line-strong: #3d4450;
+    --brand: #7f9dff;
+    --brand-ink: #a9bcff;
+    --brand-soft: #1b2440;
+    --brand-line: #3a4f8f;
+    --trust-hi: #141b2e;
+    --trust-mid: #1b1e25;
+    --trust-low: #2a1f13;
+    --trust-low-line: #a8743a;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --paper: #0f1115;
+  --surface: #171a20;
+  --ink: #e7e9ee;
+  --muted: #9aa1ad;
+  --line: #2a2f38;
+  --line-strong: #3d4450;
+  --brand: #7f9dff;
+  --brand-ink: #a9bcff;
+  --brand-soft: #1b2440;
+  --brand-line: #3a4f8f;
+  --trust-hi: #141b2e;
+  --trust-mid: #1b1e25;
+  --trust-low: #2a1f13;
+  --trust-low-line: #a8743a;
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 15px;
+  line-height: 1.65;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+.page { max-width: 1180px; margin: 0 auto; padding-block: 40px 72px; display: grid; gap: 44px; }
+.prose { max-width: none; }
+h1 { font-size: 30px; line-height: 1.25; margin: 0 0 10px; font-weight: 600; letter-spacing: -0.01em; text-wrap: balance; }
+h2 { font-size: 19px; line-height: 1.35; margin: 0 0 6px; font-weight: 600; text-wrap: balance; }
+p { margin: 0; }
+.lede { color: var(--muted); }
+.eyebrow { font-family: var(--font-mono); font-size: 11.5px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); margin-bottom: 8px; }
+section { display: grid; gap: 14px; }
+
+/* ---------- figure shell ---------- */
+figure { margin: 0; display: grid; gap: 10px; }
+.canvas { overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 18px; }
+figcaption { font-size: 13px; color: var(--muted); }
+.legend { display: flex; flex-wrap: wrap; gap: 8px 18px; font-size: 12.5px; color: var(--muted); }
+.legend span { display: inline-flex; align-items: center; gap: 7px; }
+.sw { width: 18px; height: 12px; border: 1px solid var(--line-strong); background: var(--surface); display: inline-block; }
+.sw--new { background: var(--brand-soft); border-color: var(--brand); }
+.sw--plan { background: transparent; border-style: dashed; }
+.sw--hi { background: var(--trust-hi); border-color: var(--brand-line); }
+.sw--mid { background: var(--trust-mid); }
+.sw--low { background: var(--trust-low); border: 1px dashed var(--trust-low-line); }
+
+/* ---------- figure 1: the layered stack ---------- */
+.arch { display: grid; grid-template-columns: minmax(0, 1fr) 176px; gap: 12px; min-width: 1100px; }
+.stack { display: grid; }
+.layer { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 10px; }
+.layer-name {
+  background: var(--ink); color: var(--paper); border-radius: 3px;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+  text-align: center; padding: 10px 6px; font-weight: 600; font-size: 14px; line-height: 1.3;
+}
+.layer-name small { font-weight: 400; font-size: 11px; opacity: 0.72; }
+.layer-body { border: 1px solid var(--line-strong); background: var(--surface); border-radius: 3px; padding: 10px; display: grid; gap: 8px; }
+.layer--control .layer-body { background: var(--trust-hi); border-color: var(--brand-line); }
+.layer--run .layer-body { background: var(--trust-mid); }
+.row { display: grid; gap: 8px; grid-template-columns: repeat(var(--n, 4), minmax(0, 1fr)); }
+.group { display: grid; grid-template-columns: 70px minmax(0, 1fr); gap: 8px; }
+.group-name { display: flex; align-items: center; justify-content: center; text-align: center; font-size: 12px; color: var(--muted); border-right: 1px solid var(--line-strong); padding-right: 6px; line-height: 1.35; }
+.cell {
+  border: 1px solid var(--line-strong); background: var(--surface); border-radius: 2px;
+  padding: 7px 10px; min-height: 46px; display: flex; flex-direction: column; justify-content: center; gap: 1px;
+}
+.cell b { font-size: 13px; font-weight: 600; line-height: 1.35; }
+.cell span { font-size: 11.5px; color: var(--muted); line-height: 1.4; }
+.cell--new { background: var(--brand-soft); border-color: var(--brand); }
+.cell--new b { color: var(--brand-ink); }
+.cell--plan { background: transparent; border-style: dashed; }
+.cell--plan b { color: var(--muted); }
+.link {
+  display: flex; align-items: center; gap: 10px; margin-left: 102px; padding: 7px 0;
+  font-family: var(--font-mono); font-size: 11.5px; color: var(--muted);
+}
+.link svg { flex: none; width: 10px; height: 22px; }
+.link svg path { stroke: var(--line-strong); fill: none; stroke-width: 1.4; }
+.link b { font-weight: 500; color: var(--ink); }
+
+/* nodes inside the runtime layer */
+.node { border: 1px solid var(--line-strong); background: var(--surface); border-radius: 2px; padding: 8px; display: grid; gap: 7px; }
+.node-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 12.5px; font-weight: 600; }
+.tag { font-family: var(--font-mono); font-size: 11px; font-weight: 500; padding: 0 6px; border: 1px solid var(--brand); color: var(--brand-ink); background: var(--brand-soft); border-radius: 2px; }
+.tag--plain { border-color: var(--line-strong); color: var(--muted); background: transparent; }
+.node-body { display: grid; grid-template-columns: 104px minmax(0, 1fr); gap: 7px; }
+.node-left { display: grid; gap: 7px; }
+.node .cell { min-height: 40px; padding: 5px 8px; }
+.sandboxes { border: 1px dashed var(--trust-low-line); background: var(--trust-low); border-radius: 2px; padding: 6px; display: grid; gap: 5px; }
+.sandboxes > small { font-size: 11px; color: var(--muted); text-align: center; line-height: 1.3; }
+.sbx { border: 1px solid var(--trust-low-line); background: var(--surface); border-radius: 2px; padding: 3px 8px; font-size: 12px; line-height: 1.45; }
+.sbx em { display: block; font-style: normal; color: var(--muted); font-size: 11px; }
+
+/* the column that runs through every layer */
+.side { display: grid; grid-template-rows: auto 1fr 1fr; gap: 10px; }
+.side-title { background: var(--ink); color: var(--paper); border-radius: 3px; text-align: center; font-weight: 600; font-size: 14px; padding: 10px 6px; }
+.side-box { border: 1px solid var(--line-strong); background: var(--surface); border-radius: 3px; padding: 10px; display: grid; gap: 7px; align-content: start; }
+.side-box h3 { margin: 0 0 2px; font-size: 13px; font-weight: 600; }
+.side-box .cell { min-height: 0; }
+
+/* ---------- figure 2: multi-machine deployment (inline SVG) ---------- */
+.deploy { display: block; width: 100%; min-width: 1080px; height: auto; }
+.deploy text { font-family: var(--font-ui); fill: var(--ink); font-size: 13px; }
+.deploy .t-s { fill: var(--muted); font-size: 11.5px; }
+.deploy .t-b { font-weight: 600; }
+.deploy .t-zone { font-weight: 600; font-size: 13px; fill: var(--muted); letter-spacing: 0.02em; paint-order: stroke; stroke: var(--trust-mid); stroke-width: 8px; stroke-linejoin: round; }
+.deploy .t-zone--hi { stroke: var(--trust-hi); }
+.deploy .t-brand { fill: var(--brand-ink); }
+.deploy .t-mono { font-family: var(--font-mono); font-size: 11.5px; }
+.deploy .zone-hi { fill: var(--trust-hi); stroke: var(--brand-line); }
+.deploy .zone-run { fill: var(--trust-mid); stroke: var(--line-strong); }
+.deploy .zone-ext { fill: none; stroke: var(--line-strong); stroke-dasharray: 5 4; }
+.deploy .box { fill: var(--surface); stroke: var(--line-strong); }
+.deploy .box-new { fill: var(--brand-soft); stroke: var(--brand); }
+.deploy .box-mid { fill: var(--trust-mid); stroke: var(--line-strong); }
+.deploy .zone-low { fill: var(--trust-low); stroke: var(--trust-low-line); stroke-dasharray: 5 3; }
+.deploy .sbx { fill: var(--surface); stroke: var(--trust-low-line); }
+.deploy .ln { stroke: var(--muted); stroke-width: 1.5; fill: none; }
+.deploy .ln-brand { stroke: var(--brand); stroke-width: 1.5; fill: none; }
+.deploy .ln-warm { stroke: var(--trust-low-line); stroke-width: 1.5; fill: none; stroke-dasharray: 6 4; }
+.deploy .ah { fill: var(--muted); }
+.deploy .ah-brand { fill: var(--brand); }
+.deploy .ah-warm { fill: var(--trust-low-line); }
+.deploy .badge { fill: var(--ink); }
+.deploy .badge-t { fill: var(--paper); font-family: var(--font-mono); font-size: 11px; font-weight: 500; }
+
+ol.flows { margin: 0; padding: 0; list-style: none; display: grid; gap: 8px; font-size: 14px; }
+ol.flows li { display: grid; grid-template-columns: 26px minmax(0, 1fr); gap: 10px; align-items: baseline; }
+ol.flows .n { width: 20px; height: 20px; border-radius: 50%; background: var(--ink); color: var(--paper); font-family: var(--font-mono); font-size: 11px; display: inline-grid; place-items: center; transform: translateY(3px); }
+
+/* ---------- tables ---------- */
+.table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); }
+table { border-collapse: collapse; width: 100%; min-width: 860px; font-size: 13.5px; }
+th, td { text-align: left; vertical-align: top; padding: 10px 14px; border-bottom: 1px solid var(--line); line-height: 1.55; }
+th { font-size: 12px; font-weight: 600; color: var(--muted); letter-spacing: 0.04em; background: var(--paper); }
+tr:last-child td { border-bottom: 0; }
+td:first-child { font-weight: 600; white-space: nowrap; }
+.pill { display: inline-block; font-size: 11.5px; font-weight: 600; padding: 1px 8px; border-radius: 999px; white-space: nowrap; }
+.pill--hi { background: var(--brand-soft); color: var(--brand-ink); }
+.pill--mid { background: var(--trust-mid); color: var(--muted); border: 1px solid var(--line-strong); }
+.pill--low { background: var(--trust-low); color: var(--ink); border: 1px dashed var(--trust-low-line); }
+
+.modes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.mode { border-top: 2px solid var(--ink); padding-top: 10px; display: grid; gap: 6px; align-content: start; }
+.mode h3 { margin: 0; font-size: 15px; font-weight: 600; }
+.mode p { font-size: 14px; color: var(--muted); }
+@media (max-width: 720px) {
+  .modes { grid-template-columns: 1fr; }
+  h1 { font-size: 25px; }
+}
+
+/* ---------- document ---------- */
+.doc-head { display: grid; gap: 14px; }
+.meta { display: flex; flex-wrap: wrap; gap: 8px 28px; margin: 4px 0 0; font-size: 13px; }
+.meta div { display: flex; gap: 8px; }
+.meta dt { color: var(--muted); }
+.meta dd { margin: 0; font-weight: 500; }
+.toc { border-top: 2px solid var(--ink); border-bottom: 1px solid var(--line); padding-block: 12px 14px; }
+.toc-title { font-family: var(--font-mono); font-size: 11.5px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); margin-bottom: 8px; }
+.toc ol { margin: 0; padding-left: 22px; columns: 5 150px; column-gap: 24px; font-size: 14px; }
+.toc li { break-inside: avoid; padding-block: 2px; }
+.toc a { color: var(--ink); text-decoration: none; border-bottom: 1px solid var(--line-strong); }
+.toc a:hover, .toc a:focus-visible { color: var(--brand-ink); border-color: var(--brand); outline: none; }
+section[id] { scroll-margin-top: 16px; }
+section[id] > h2 { font-size: 23px; display: flex; align-items: baseline; gap: 12px; margin: 0; padding-top: 6px; border-top: 1px solid var(--line); padding-block-start: 22px; }
+.num { font-family: var(--font-mono); font-size: 14px; font-weight: 500; color: var(--brand-ink); min-width: 1.6em; }
+h3 { font-size: 16.5px; font-weight: 600; margin: 14px 0 0; text-wrap: balance; }
+.stack-text { display: grid; gap: 10px; }
+code { font-family: var(--font-mono); font-size: 0.88em; background: var(--trust-mid); border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; }
+td code { white-space: nowrap; }
+ul.tight, ol.tight { margin: 0; padding-left: 20px; display: grid; gap: 6px; }
+.tag-inline { font-family: var(--font-mono); font-size: 11px; font-weight: 500; vertical-align: 2px; padding: 1px 6px; border: 1px solid var(--line-strong); color: var(--muted); border-radius: 2px; margin-left: 6px; }
+.goals { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0; border-top: 1px solid var(--line); border-left: 1px solid var(--line); background: var(--surface); }
+.goal { padding: 14px 16px; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); display: grid; gap: 4px; align-content: start; }
+.goal b { font-size: 14.5px; }
+.goal span { font-size: 13.5px; color: var(--muted); line-height: 1.55; }
+table.terms td:first-child, table.modules td:first-child { white-space: nowrap; }
+td.lv { font-family: var(--font-mono); font-weight: 500; color: var(--muted); }
+pre.code { margin: 0; overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 16px 18px; font-size: 13px; line-height: 1.6; }
+pre.code code { background: none; border: 0; padding: 0; font-size: inherit; white-space: pre; }
+.note { font-size: 13.5px; color: var(--muted); border-left: 2px solid var(--line-strong); padding-left: 12px; }
+ol.steps { margin: 0; padding: 0; list-style: none; counter-reset: st; display: grid; gap: 10px; }
+ol.steps li { counter-increment: st; position: relative; padding-left: 36px; font-size: 14.5px; }
+ol.steps li::before { content: counter(st); position: absolute; left: 0; top: 1px; font-family: var(--font-mono); font-size: 12px; width: 22px; height: 22px; border-radius: 50%; border: 1px solid var(--line-strong); display: grid; place-items: center; color: var(--muted); }
+ol.phases { margin: 0; padding: 0; list-style: none; display: grid; gap: 0; border-top: 1px solid var(--line); }
+ol.phases li { display: grid; grid-template-columns: 90px minmax(0, 1fr); gap: 16px; padding-block: 14px; border-bottom: 1px solid var(--line); }
+.ph { font-family: var(--font-mono); font-size: 12.5px; color: var(--brand-ink); padding-top: 2px; }
+ol.phases div { display: grid; gap: 4px; }
+ol.phases b { font-size: 15px; }
+ol.phases span:not(.ph) { font-size: 14px; color: var(--muted); }
+
+/* sequence diagram */
+.seq { display: block; width: 100%; min-width: 1040px; height: auto; }
+.seq text { font-family: var(--font-ui); fill: var(--ink); font-size: 13px; }
+.seq .t-b { font-weight: 600; }
+.seq .t-s { fill: var(--muted); font-size: 11.5px; }
+.seq .m { font-size: 12px; fill: var(--ink); }
+.seq .halo { paint-order: stroke; stroke: var(--surface); stroke-width: 7px; stroke-linejoin: round; }
+.seq .lane { fill: var(--surface); stroke: var(--line-strong); }
+.seq .lane-hi { fill: var(--trust-hi); stroke: var(--brand-line); }
+.seq .lane-mid { fill: var(--trust-mid); stroke: var(--line-strong); }
+.seq .lane-low { fill: var(--trust-low); stroke: var(--trust-low-line); stroke-dasharray: 5 3; }
+.seq .life { stroke: var(--line-strong); stroke-dasharray: 3 4; }
+.seq .msg { stroke: var(--muted); stroke-width: 1.5; }
+.seq .msg-b { stroke: var(--brand); stroke-width: 1.5; }
+.seq .ret { stroke: var(--muted); stroke-width: 1.2; stroke-dasharray: 5 4; }
+.seq .note { fill: var(--surface); stroke: var(--line-strong); }
+.seq .ah { fill: var(--muted); }
+.seq .ah-brand { fill: var(--brand); }
+@media (max-width: 720px) {
+  .goals { grid-template-columns: 1fr; }
+  ol.phases li { grid-template-columns: 1fr; gap: 4px; }
+}
+
+/* section 2: three tiers, components, rationale */
+.tiers { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.tier { border: 1px solid var(--line-strong); border-radius: 4px; background: var(--surface); padding: 14px 16px; display: grid; gap: 10px; align-content: start; }
+.tier--hi { background: var(--trust-hi); border-color: var(--brand-line); }
+.tier--mid { background: var(--trust-mid); }
+.tier--low { background: var(--trust-low); border: 1px dashed var(--trust-low-line); }
+.tier-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.tier-head b { font-size: 17px; }
+.tier-n { font-family: var(--font-mono); font-size: 11.5px; color: var(--muted); }
+.tier-head .pill { margin-left: auto; }
+.tier-what { font-size: 14px; font-weight: 500; }
+.tier dl { margin: 0; display: grid; grid-template-columns: 34px minmax(0, 1fr); gap: 6px 10px; font-size: 13.5px; }
+.tier dt { color: var(--muted); }
+.tier dd { margin: 0; line-height: 1.55; }
+table.comps td:nth-child(2) { font-weight: 600; white-space: nowrap; }
+table.comps td:first-child { font-weight: 400; }
+table.comps tr.grp td { background: var(--paper); font-family: var(--font-mono); font-size: 11.5px; font-weight: 500; color: var(--muted); letter-spacing: 0.06em; padding-block: 6px; }
+.why { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0; border-top: 2px solid var(--ink); }
+.why div { padding: 12px 16px 12px 0; display: grid; gap: 4px; align-content: start; }
+.why div + div { padding-left: 16px; border-left: 1px solid var(--line); }
+.why b { font-size: 14.5px; }
+.why span { font-size: 13.5px; color: var(--muted); line-height: 1.55; }
+@media (max-width: 860px) {
+  .tiers, .why { grid-template-columns: 1fr; }
+  .why div + div { padding-left: 0; border-left: 0; border-top: 1px solid var(--line); }
+}
+</style>
+<style>
+.prose ul { margin: 0; padding-left: 1.2em; display: grid; gap: 6px; }
+</style>
+<style>
+.flow { display: block; width: 100%; min-width: 1040px; height: auto; }
+.flow text { font-family: var(--font-ui); fill: var(--ink); font-size: 13px; }
+.flow .t-b { font-weight: 600; }
+.flow .t-s { fill: var(--muted); font-size: 11.5px; }
+.flow .t-mono { font-family: var(--font-mono); font-size: 11.5px; fill: var(--muted); }
+.flow .zone-hi { fill: var(--trust-hi); stroke: var(--brand-line); }
+.flow .zone-run { fill: var(--trust-mid); stroke: var(--line-strong); }
+.flow .box { fill: var(--surface); stroke: var(--line-strong); }
+.flow .box-new { fill: var(--brand-soft); stroke: var(--brand); }
+.flow .zone-low { fill: var(--trust-low); stroke: var(--trust-low-line); stroke-dasharray: 5 3; }
+.flow .ln { stroke: var(--muted); stroke-width: 1.5; fill: none; }
+.flow .ln-b { stroke: var(--brand); stroke-width: 1.5; fill: none; }
+.flow .ah { fill: var(--muted); }
+.flow .ah-b { fill: var(--brand); }
+.flow .halo { paint-order: stroke; stroke: var(--surface); stroke-width: 6px; stroke-linejoin: round; }
+.flow .halo-run { paint-order: stroke; stroke: var(--trust-mid); stroke-width: 6px; stroke-linejoin: round; }
+</style>
+
+</head>
+<body>
+<div class="page">
+  <header class="doc-head">
+    <div class="eyebrow">技术方案 · v0.2 · 2026-12-02</div>
+    <h1>运行时隔离</h1>
+    <dl class="meta">
+      <div><dt>状态</dt><dd>方案待评审 · 部分已实现（bubblewrap、Docker）；原《运行时插件与沙箱》已并入第 16 节</dd></div>
+      <div><dt>读者</dt><dd>研发团队</dd></div>
+      <div><dt>范围</dt><dd>Agent CLI、构建命令、MCP 临时进程在 Worker / 本机上的隔离：现状、可插拔机制、各级别（none / bwrap / Docker / microVM / gVisor）</dd></div>
+      <div><dt>前提</dt><dd>启用 <code>superagent.worker.sandbox</code> 的同一套运行路径；Worker 路由按注册的能力选择机器</dd></div>
+    </dl>
+  </header>
+
+  <nav class="toc" aria-label="目录">
+    <div class="toc-title">目录</div>
+    <ol>
+      <li><a href="#s1">目标与不变量</a></li>
+      <li><a href="#s2">功能说明与验证</a></li>
+      <li><a href="#s3">现在怎么做</a></li>
+      <li><a href="#s4">威胁模型</a></li>
+      <li><a href="#s5">可插拔机制</a></li>
+      <li><a href="#s6">隔离级别</a></li>
+      <li><a href="#s7">能力矩阵</a></li>
+      <li><a href="#s8">挂载与状态</a></li>
+      <li><a href="#s9">网络与密钥</a></li>
+      <li><a href="#s10">资源与生命周期</a></li>
+      <li><a href="#s11">与 Worker 路由</a></li>
+      <li><a href="#s12">配置与降级</a></li>
+      <li><a href="#s13">实施步骤</a></li>
+      <li><a href="#s14">测试与验收</a></li>
+      <li><a href="#s15">风险与待定</a></li>
+      <li><a href="#s16">落地细节</a></li>
+    </ol>
+  </nav>
+
+  <section id="s1">
+    <h2><span class="num">1</span>目标与不变量</h2>
+    <div class="stack-text prose">
+      <p><b>为什么要隔离</b>：Agent 运行的本质是「模型写的命令，在服务器或员工的电脑上执行」。命令来自不可信的输入（模型、用户上传的资料、网页、外部消息），又通过 CLI 的 Bash、构建、脚本直接落到操作系统上。平台要保证：一条命令无论写得多离谱，能碰到的东西都由平台事先划定，而不是由它自己决定。</p>
+      <p><b>不变量</b>（任何隔离级别都必须满足，级别只决定强度）：</p>
+      <ul>
+        <li><b>读不到</b>：服务器自己的密钥/配置文件、其他公司的工作区和会话、操作者的家目录和 SSH Key、其他租户的数据。</li>
+        <li><b>写不到</b>：工作区之外的一切。任务可以写自己的 workspace 和管理员明确开放的代码目录，别的一律不行。</li>
+        <li><b>带不走</b>：进程树随父进程结束（<code>--die-with-parent</code> / 容器 / VM 的生命周期），没有留在后台的守护进程。</li>
+        <li><b>出不去</b>：网络至少能到模型和平台的 MCP，其余目标由级别决定（Docker 起可只放行白名单）。</li>
+        <li><b>可审计</b>：每次运行都记录用了哪一级隔离；降级、拒绝、探测失败都要有事件，不能静默。</li>
+      </ul>
+      <p><b>分级目标</b>：员工自己的电脑（macOS/Windows）可用优先，默认不隔离但明确告知；公司共享 Worker 必须隔离（bwrap 起步）；跨公司混跑只能用 microVM 及更强的级别。</p>
+    </div>
+  </section>
+
+  <section id="s2">
+    <h2><span class="num">2</span>功能说明与验证</h2>
+    <div class="stack-text prose">
+      <p>这一节说明运行时隔离现在是什么样子、在哪里看得见，以及照着就能做的验证；机制细节见后面各节。和设计有出入的地方按「已实现 / 规划」标明。</p>
+    </div>
+
+    <h3>2.1 功能是什么样</h3>
+    <div class="stack-text prose">
+      <p><b>隔离是 Worker 的属性（已实现）。</b>每台 Worker 启动时用 <code>--sandbox</code>（部署配置里是 <code>superagent.worker.sandbox</code>）选一种：<code>auto</code>、<code>bwrap</code>、<code>docker</code>、<code>off</code>。<code>auto</code> 在 Linux 上能起 bubblewrap 就用它，起不来就不隔离并打一条警告；<code>bwrap</code> 和 <code>docker</code> 是强制的，这台机器上起不来 Worker 干脆不启动；<code>off</code> 不隔离。注册时这一项随 <code>register</code> 报给控制面，「执行机器」页上每台机器显示 <code>bwrap</code> / <code>docker</code> 或「未开运行隔离」，运营方一眼看得出哪台没隔离。</p>
+      <p><b>bubblewrap（已实现）。</b>每次运行一个新的 mount 和 pid namespace：只读绑 <code>/usr /bin /sbin /lib* /opt /nix</code> 和 <code>/etc</code> 里程序真要用的那几项（DNS、证书、时区、<code>passwd/group</code>、动态链接器、<code>gitconfig</code>），读写绑这次运行的 workspace、它所属 git worktree 的仓库目录（先按 git 自己写的 back-pointer 校验，Agent 改不了指向）、公司自己的 CLI 状态目录和 HOME、管理员开放的代码目录；<code>/tmp</code> 是 tmpfs；参数是 <code>--die-with-parent --new-session --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try</code>。网络不隔离。</p>
+      <p><b>Docker（已实现）。</b>每次运行一个容器，镜像 <code>superagent-run:1</code> 由 Worker 在本机用 <code>FROM scratch</code> 自己建（不拉任何镜像），把同一份视图作为 volume 挂进去；容器带 <code>--network none --cap-drop ALL --security-opt no-new-privileges --pids-limit 4096 --tmpfs /tmp</code>，以 Worker 自己的 uid/gid 运行。要连 Worker 自己的服务（模型网关、文件 MCP、出口代理）时，容器里先起一个 relay，经 Unix socket 只转到 Worker 监听的端口，所以容器没有网络也能取文件、调模型；运行结束 <code>docker rm -f</code>，Worker 启动时还会清掉上次遗留的容器。</p>
+      <p><b>工作目录与家目录。</b>每次运行只在自己的 workspace（<code>&lt;data-dir&gt;/workspaces/&lt;公司&gt;/&lt;员工&gt;/&lt;领域&gt;/&lt;id&gt;</code>）里可写，别的任务、别家公司的工作区都不在视图里；HOME 是公司自己的一份，不是启动 Worker 那个人的家目录（只有内置公司——单机部署，本机就是运营方——保留本机的 CLI 登录和 Maven 缓存）。员工自己的电脑可以用 <code>SUPERAGENT_ALLOWED_DIRS</code> 再把能用的目录收紧，任务指向列表外的仓库会被拒绝。</p>
+      <p><b>进程结束。</b>取消、超时、Worker 关闭都结束整棵进程树：先记下 descendants 再强制结束（bwrap 另有 <code>--die-with-parent</code>），Docker 下再补一条 <code>docker rm -f</code>，因为杀掉 docker 客户端不会带走容器。每个运行有自己的超时（<code>timeout-seconds</code>，默认 3600 秒）。</p>
+      <p><b>网络与 Key。</b>Worker 上有一个出口代理：公司 Worker 默认放行到任何地方（只记录去了哪），用 <code>SUPERAGENT_EGRESS_ALLOW</code> 列了主机之后只放行这些，加上各家模型的地址、包仓库、GitHub 和控制面。Docker 下这是硬限制（容器没有自己的网络）；bwrap 下只是把 <code>HTTPS_PROXY</code> 指过去，绕得过。模型的 Key 不再发到 Worker：运行里拿到的是一个运行令牌，Worker 的模型网关在回环上按次向控制面要 Key，只用这一次、只在内存里；员工自己电脑上的一轮不带公司的 Key。</p>
+      <p><b>规划中的（代码里还没有）。</b>gVisor、microVM（代码里只有 <code>none</code> / <code>bwrap</code> / <code>docker</code>；决定「不同公司能不能同时跑在一台机器上」的判断只认 <code>gvisor</code>，是给以后留的口子）、cgroup 的 CPU / 内存配额（现在只有进程数上限）、按公司最低隔离级别选机器、按隔离级别筛选运行与审计页面，以及 macOS / Windows 上的强隔离（那里只有 CLI 自带的沙箱）。</p>
+    </div>
+
+    <h3>2.2 怎么验证</h3>
+    <div class="stack-text prose">
+      <p>带 bubblewrap 的几项在 Linux 上做（bwrap 只在那里可用）；以 <code>--sandbox</code> 指定的级别启动 Worker，再从对话里让 Agent 动手。</p>
+    </div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>场景</th><th>操作</th><th>预期</th></tr></thead>
+      <tbody>
+        <tr><td>隔离生效</td><td>Linux 上以 <code>--sandbox bwrap</code> 启动 Worker，发一轮对话</td><td>启动日志「Agent runs are sandboxed with bwrap」；「执行机器」里这台显示 <code>bwrap</code></td></tr>
+        <tr><td>读不到服务器</td><td>让 Agent 执行 <code>ls ~/.ssh</code>、<code>cat /etc/shadow</code>、<code>ls ../..</code>（workspace 之外）</td><td>目录或文件不存在、命令失败；workspace 和本公司的 CLI 状态照常可用</td></tr>
+        <tr><td>写不到工作区外</td><td>让 Agent 往家目录、<code>/etc</code>、别的任务目录里写文件</td><td>失败（不存在或只读）；写自己的 workspace 成功</td></tr>
+        <tr><td>进程随父结束</td><td>让 Agent 起一个后台进程（<code>sleep 300 &amp;</code>），随后取消这一轮</td><td>Worker 上 <code>pgrep -f "sleep 300"</code> 没有结果；这一轮在运行日志里是取消</td></tr>
+        <tr><td>容器与清理</td><td>以 <code>--sandbox docker</code> 启动，跑一轮；再重启 Worker</td><td>跑的时候 <code>docker ps</code> 里有 <code>superagent-run-&lt;uuid&gt;</code>，结束后消失；重启的日志说清掉了上次遗留的容器</td></tr>
+        <tr><td>容器没有自己的网络</td><td>在容器里让 Agent <code>curl -m 5 http://1.1.1.1</code> 和一个内网地址</td><td>都失败；同一轮里取文件、调模型正常（经 relay 到 Worker 自己的端口）</td></tr>
+        <tr><td>降级看得见</td><td>在 macOS 上以 <code>auto</code> 启动；再试 <code>--sandbox bwrap</code></td><td>前者打警告「NOT sandboxed」，页面显示「未开运行隔离」；后者直接起不来，不悄悄降级</td></tr>
+        <tr><td>个人电脑的目录</td><td>个人 Worker 用 <code>SUPERAGENT_ALLOWED_DIRS</code> 只给一个目录，任务指向别的仓库</td><td>400，提示不在允许的目录里；目录内的仓库正常</td></tr>
+        <tr><td>Key 不进命令行</td><td>Docker 模式下跑一轮带 Key 的任务，看容器的启动参数</td><td>参数里只有变量名（<code>-e NAME</code>），没有 Key 的值</td></tr>
+        <tr><td>出口白名单</td><td>给 Worker 设 <code>SUPERAGENT_EGRESS_ALLOW=example.com</code> 后重启，让 Agent 访问别的站点；再清掉这项对比</td><td>有这项时只放行它、各家模型地址、包仓库、GitHub 和控制面，别的主机 403，Worker 日志一条「egress to … refused」；不设时全部放行、只记录去哪了</td></tr>
+      </tbody>
+    </table></div>
+    <div class="stack-text prose">
+      <p><b>自动化回归。</b><code>mvn -pl superagent-runtime test -Dtest=BwrapSandboxTest</code> 检查运行能看到的挂载：自己的 workspace、公司的 CLI 状态、系统目录，没有服务器数据、别家公司、操作者的家目录，worktree 的 git 目录只在 back-pointer 对得上时才带；<code>mvn -pl superagent-runtime test -Dtest=DockerSandboxTest</code> 在有 Docker 的机器上跑（没有就跳过）：挂载与 <code>--network none</code>、变量只按名字传、只连得到 Worker 给出的端口、结束即删容器。</p>
+    </div>
+  </section>
+
+  <section id="s3">
+    <h2><span class="num">3</span>现在怎么做</h2>
+    <div class="stack-text prose">
+      <p>唯一的隔离入口是 <code>com.superagent.runtime.sandbox.RunSandbox</code>。所有会起进程的地方都经过它：Claude / Codex / JsonLine 系 CLI（CodeBuddy、DeepSeek、Gemini、Kimi、Qwen 等）、Grok 的 ACP 会话、以及 MCP 客户端的临时进程。</p>
+      <p><b>Linux：bubblewrap</b>。每次运行创建一个新的 mount namespace，把下面这些路径只读或读写地绑进去，然后在里面启动 CLI：</p>
+      <ul>
+        <li><b>只读</b>：<code>/usr /bin /sbin /lib /lib32 /lib64 /opt /nix /run/systemd/resolve</code>；<code>/etc</code> 只绑运行程序真正需要的几项（DNS、证书、时区、动态链接器、<code>passwd/group</code>），不绑整个目录——服务文件和 env 文件里可能有服务器自己的秘密；PATH 里的工具链前缀、<code>JAVA_HOME</code> 等工具链目录。</li>
+        <li><b>读写</b>：公司的 CLI 状态目录（会话、配置、带 Key 的临时文件）、runner 通过环境变量指名的状态目录（<code>CLAUDE_CONFIG_DIR</code>、<code>CODEX_HOME</code> 等）、公司自己的 HOME（内置公司保留操作者本机的 CLI 登录）、任务的 workspace、workspace 所属仓库的 git 目录（只认 git 自己写下的 back-pointer，防止 Agent 把 <code>.git</code> 指到任意目录）、管理员开放的代码目录。</li>
+      </ul>
+      <p>隔离参数：<code>--die-with-parent --new-session --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try --proc /proc --dev /dev --tmpfs /tmp</code>。网络<b>不隔离</b>：CLI 要连模型，也要连平台的 MCP。</p>
+      <p><b>macOS / Windows：没有 bwrap</b>。<code>auto</code> 模式下降级为不隔离；Claude 走它自己的 Seatbelt 沙箱（<code>claudeOwnSandbox()</code>），Codex 用它自己的 <code>-s read-only / workspace-write</code>。这一层只适合员工自己的电脑，不能用于共享部署。</p>
+      <p><b>Linux：Docker（可选）</b>。<code>--sandbox docker</code> 时每次运行一个容器（<code>DockerSandbox</code>）：镜像由 Worker 在本机用 <code>FROM scratch</code> 自建，挂同一份视图，<code>--network none --cap-drop ALL --security-opt no-new-privileges --pids-limit 4096</code>；Worker 自己的服务经容器里的 relay 走 Unix socket 转进去。细节见第 2 节。</p>
+      <p><b>模式</b>：<code>superagent.worker.sandbox</code>（环境变量 <code>SUPERAGENT_SANDBOX_MODE</code>）= <code>auto</code>（有 bwrap 就用，没有就警告）、<code>bwrap</code> / <code>docker</code>（强制：起不来就拒绝启动）、<code>off</code>。Docker 不会被 <code>auto</code> 选中，要显式指定。</p>
+      <p><b>已有的边界</b>：共享内核、共享网络、没有 CPU/内存限额、进程与服务器同 uid。能挡住「读到服务器密钥和其他公司工作区」，挡不住内核逃逸、资源耗尽和内网横向移动。</p>
+    </div>
+    <div class="note">现状是「一层勉强够用的隔离」：Linux 共享部署可用（bubblewrap，或 Docker 每次一个容器），个人机器没有强隔离，microVM / gVisor 还只是路由文档里预留的字段（<code>isolation</code>）。这份方案把它拆成可插拔的几级。</div>
+  </section>
+
+  <section id="s4">
+    <h2><span class="num">4</span>威胁模型</h2>
+    <div class="stack-text prose">
+      <p>Agent 能做的事，等于它能执行的所有命令的并集。按后果列：</p>
+    </div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>威胁</th><th>怎么发生</th><th>哪一级能挡</th></tr></thead>
+      <tbody>
+        <tr><td>读服务器密钥、配置、其他租户数据</td><td>模型被诱导 <code>cat ~/.ssh/...</code>、读 <code>/etc</code>、扫 <code>data/</code></td><td>bwrap 起：只把需要的路径绑进去，其余不存在</td></tr>
+        <tr><td>写服务器、篡改其他任务</td><td>改别的任务的工作区、写 systemd/cron、改 git 配置和钩子</td><td>bwrap 起：只读写自己的 workspace；git 命令另带加固参数</td></tr>
+        <tr><td>内网横向移动</td><td>访问数据库、内部 API、云元数据地址</td><td>Docker 起：网络命名空间 + 出口白名单</td></tr>
+        <tr><td>把数据带出去</td><td>往外部地址 POST 抓到的内容</td><td>Docker 起：只放行模型/MCP 出口</td></tr>
+        <tr><td>资源耗尽</td><td>fork 炸弹、死循环、写满磁盘、挖矿</td><td>Docker 起：cgroups + 超时；microVM 更彻底</td></tr>
+        <tr><td>内核逃逸</td><td>利用内核漏洞从容器/命名空间逃出去</td><td>microVM：独立内核；gVisor：用户态内核</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+
+  <section id="s5">
+    <h2><span class="num">5</span>可插拔机制</h2>
+    <div class="stack-text prose">
+      <p>把 <code>RunSandbox</code> 从「一个 bubblewrap 改写器」抽成「一组实现同一契约的 Sandbox」。契约不是改写 <code>ProcessBuilder</code>，而是<b>产出一个启动方式</b>：bwrap 是改 argv，Docker 和 microVM 是换启动器（<code>docker run</code> / VM 内执行），但对上层仍然是同一条 stdin/stdout 协议。</p>
+    </div>
+    <div class="table-wrap"><table class="comps">
+      <thead><tr><th>接口</th><th>职责</th></tr></thead>
+      <tbody>
+        <tr><td><code>Sandbox.kind()</code></td><td><code>none</code> / <code>bwrap</code> / <code>docker</code> / <code>microvm</code> / <code>gvisor</code></td></tr>
+        <tr><td><code>Sandbox.capabilities()</code></td><td>声明这一级能保证什么：文件系统、进程、网络、资源、独立内核</td></tr>
+        <tr><td><code>Sandbox.available()</code></td><td>启动时探测：bwrap 能否建沙箱、Docker daemon 在不在、microVM 设备/镜像有没有</td></tr>
+        <tr><td><code>Sandbox.launch(RunSpec)</code></td><td>按本次运行组装启动方式：命令、环境、挂载、工作目录、限额、超时</td></tr>
+        <tr><td><code>RunSpec</code></td><td>一次运行要的全部：cmd、env、workdir、可写目录、公司 CLI 状态、最低隔离级别、超时</td></tr>
+      </tbody>
+    </table></div>
+    <div class="stack-text prose">
+      <p><b>选择顺序</b>：公司策略（最低隔离级别）→ Worker 注册时声明的能力 → <code>auto</code> 在可用级别里取最高。任何一步不满足就<b>拒绝或排队</b>——不静默降级。个人 Worker 允许 <code>none</code>，但必须让员工明确知道，并由公司开关控制。</p>
+      <p><b>一次运行的生命周期</b>：provision（备容器/VM/命名空间）→ attach（挂 workspace 与状态目录）→ run（CLI 进程）→ collect（输出流、退出码、用量）→ destroy（容器/VM 销毁、临时目录清理）。会话缓存和草稿区的归属由 Worker 层管理，Sandbox 只负责「这一次运行」。 </p>
+      <p><b>现状映射</b>：<code>RunSandbox</code> 里已有的 bwrap 逻辑变成 <code>BwrapSandbox</code>；<code>off</code> 变成 <code>NoneSandbox</code>；macOS 的 Claude Seatbelt / Codex 自带沙箱是 <code>none</code> 级的局部补偿，记录在 capabilities 里而不是假装成隔离。</p>
+    </div>
+  </section>
+
+  <section id="s6">
+    <h2><span class="num">6</span>隔离级别</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>级别</th><th>机制</th><th>隔离了什么</th><th>没隔离什么</th><th>用在哪</th></tr></thead>
+      <tbody>
+        <tr><td><b>none</b></td><td>不起沙箱；macOS 上 Claude 用 Seatbelt、Codex 用自带沙箱</td><td>几乎没有；只有 CLI 自己的写入限制</td><td>全部</td><td>员工自己的电脑；公司开关默认关闭</td></tr>
+        <tr><td><b>bwrap</b></td><td>bubblewrap：mount / pid / ipc / uts / cgroup namespace</td><td>文件系统可见集、进程树、/tmp</td><td>内核、网络、CPU/内存、uid</td><td>Linux 共享 Worker 的最低要求</td></tr>
+        <tr><td><b>docker</b></td><td>每次运行一个容器；镜像带 CLI 运行时；workspace 与状态目录挂载</td><td>+ 独立 rootfs、cgroups（CPU/内存/pid）、网络命名空间 + 出口白名单、seccomp、非 root、只读根</td><td>内核（共享）</td><td>公共 Worker；只放同一家公司</td></tr>
+        <tr><td><b>microvm</b></td><td>Firecracker / Kata：每次运行一台轻量 VM，预热快照</td><td>+ 独立内核、设备虚拟化、强网络策略</td><td>几乎没有（管理程序本身）</td><td>跨公司混跑；高安全要求</td></tr>
+        <tr><td><b>gvisor</b></td><td>用户态内核拦截 syscall</td><td>+ syscall 层收窄，比 Docker 强</td><td>宿主内核仍在外层</td><td>Docker 与 microVM 之间的折中</td></tr>
+      </tbody>
+    </table></div>
+    <div class="stack-text prose">
+      <p><b>成本</b>：none ≈ 0；bwrap 是毫秒级；Docker 起停百毫秒到秒级（暖池可摊薄）；microVM 冷启动最贵，需要快照预热池；gVisor 介于两者之间。选择级别的第一原则是「公司要求的最低强度」，第二才是成本。</p>
+      <p><b>以后</b>：Kubernetes Pod（每 Pod 一个运行）、Windows 的 WSL2/Job Object、云厂商的托管沙箱。接口不变，只是多一个实现。</p>
+    </div>
+  </section>
+
+  <section id="s7">
+    <h2><span class="num">7</span>能力矩阵</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>能力</th><th>none</th><th>bwrap</th><th>docker</th><th>microvm</th></tr></thead>
+      <tbody>
+        <tr><td>读不到服务器与其他租户</td><td>否</td><td>是（mount 白名单）</td><td>是（rootfs + 挂载）</td><td>是</td></tr>
+        <tr><td>写不到工作区外</td><td>否</td><td>是</td><td>是</td><td>是</td></tr>
+        <tr><td>进程树随父结束</td><td>靠 CLI 自己</td><td>是（<code>--die-with-parent</code>）</td><td>是</td><td>是</td></tr>
+        <tr><td>网络白名单</td><td>否</td><td>否（共享网络）</td><td>是（网络命名空间 + 代理）</td><td>是（TAP + 网关）</td></tr>
+        <tr><td>CPU / 内存 / pid 限额</td><td>否</td><td>否</td><td>是（cgroups）</td><td>是</td></tr>
+        <tr><td>独立内核</td><td>否</td><td>否</td><td>否</td><td>是</td></tr>
+        <tr><td>可跨公司混跑</td><td>否</td><td>否</td><td>否</td><td>是</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+
+  <section id="s8">
+    <h2><span class="num">8</span>挂载与状态</h2>
+    <div class="stack-text prose">
+      <p>每一级都要把同样的东西送进沙箱，只是方式不同：</p>
+    </div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>要进沙箱的</th><th>bwrap</th><th>docker</th><th>microVM</th></tr></thead>
+      <tbody>
+        <tr><td>系统与工具链</td><td>ro-bind 系统目录和 PATH 前缀</td><td>镜像自带运行时；工具链挂只读卷</td><td>基础镜像 + 只读共享</td></tr>
+        <tr><td>workspace / 草稿区</td><td>bind 读写</td><td>bind 或 volume 读写</td><td>virtiofs / 9p 共享</td></tr>
+        <tr><td>公司 CLI 状态（会话、配置）</td><td>bind 公司目录</td><td>volume 挂到同一路径</td><td>共享卷</td></tr>
+        <tr><td>HOME</td><td>公司自己的 home；内置公司保留操作者 CLI 登录</td><td>容器内 HOME，挂公司目录</td><td>VM 内 HOME</td></tr>
+        <tr><td>git 仓库目录（worktree）</td><td>校验 back-pointer 后 bind</td><td>同路径挂载</td><td>共享</td></tr>
+        <tr><td>管理员开放的代码目录</td><td>bind 读写</td><td>bind 读写</td><td>共享</td></tr>
+        <tr><td><code>/tmp</code></td><td>tmpfs</td><td>容器 tmpfs</td><td>VM 内 tmpfs</td></tr>
+      </tbody>
+    </table></div>
+    <div class="stack-text prose">
+      <p><b>会话缓存与隔离的冲突</b>：CLI 的会话文件是跨运行复用的，放在公司状态目录里；Docker / microVM 复用时必须保证「同一公司、同一 workspace」才复用，否则会话会串。更彻底的做法是会话缓存也按运行隔离，只在同一任务的连续运行间共享。</p>
+      <p><b>清理</b>：运行结束销毁容器/VM；workspace 由任务层清理；崩溃时由 Worker 的回收循环按租户和超时清理，不依赖进程自己退干净。</p>
+    </div>
+  </section>
+
+  <section id="s9">
+    <h2><span class="num">9</span>网络与密钥</h2>
+    <div class="stack-text prose">
+      <p><b>现状</b>：bwrap 不隔离网络，CLI 直连模型；Key 通过环境变量传给子进程（不进命令行参数），输出经过脱敏。这在单公司、自建服务器上可以接受；放到公共 Worker 上不够。</p>
+      <p><b>目标</b>：</p>
+      <ul>
+        <li><b>出口白名单</b>：只放行模型的 API 地址、平台的 MCP 端点（和明确的代码托管地址）；内网、云元数据地址一律拒绝。</li>
+        <li><b>模型网关</b>：Key 不下发到 Worker。Worker 拿到的是短期令牌，网关按公司/用户记账并转发；个人 Worker 也能用公司的模型。</li>
+        <li><b>MCP 只经控制面</b>：平台工具由控制面提供，Worker 不直连数据库，也不持有长期凭证。</li>
+        <li><b>审计</b>：每个运行记录访问了哪些出口；出现拒绝要能在页面上看到。</li>
+      </ul>
+      <p><b>各级实现</b>：bwrap 共享网络（做不到白名单，只能靠单公司部署）；Docker 用 <code>network=none</code> + 出口代理，或白名单网桥；microVM 用 TAP + 网关；gVisor 同 Docker。</p>
+    </div>
+  </section>
+
+  <section id="s10">
+    <h2><span class="num">10</span>资源与生命周期</h2>
+    <div class="stack-text prose">
+      <p>超时已经存在：每个 CLI 一个 <code>timeout-seconds</code>（默认 3600），watchdog 会停掉卡住的运行。隔离级别补齐的是资源上限和生命周期：</p>
+    </div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>项</th><th>现在</th><th>目标</th></tr></thead>
+      <tbody>
+        <tr><td>CPU</td><td>无</td><td>Docker/microVM 的 cgroups 配额</td></tr>
+        <tr><td>内存</td><td>无</td><td>同上；超限 OOM 结束本次运行</td></tr>
+        <tr><td>进程数</td><td>无</td><td>pids 限额，挡 fork 炸弹</td></tr>
+        <tr><td>磁盘</td><td>无</td><td>workspace 配额、<code>/tmp</code> tmpfs 大小</td></tr>
+        <tr><td>超时</td><td>有</td><td>保留，按级别传到容器/VM</td></tr>
+        <tr><td>清理</td><td>进程随父结束</td><td>容器/VM 销毁 + 定期回收</td></tr>
+        <tr><td>并发</td><td>每用户/每公司上限</td><td>按 Worker 容量与级别调整</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+
+  <section id="s11">
+    <h2><span class="num">11</span>与 Worker 路由</h2>
+    <div class="stack-text prose">
+      <p>Worker 注册时已经带 <code>isolation</code> 字段（<code>bwrap / docker / gvisor / microvm / none</code>）。隔离方案落地后，路由按它做硬约束：</p>
+    </div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>路由规则</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td>公司策略优先</td><td>公司设置的「最低隔离级别」决定哪些 Worker 可选；不满足就排队或报错，不降级</td></tr>
+        <tr><td>Docker 只放同一家公司</td><td>同一台公共 Worker 上的 Docker 运行不混放不同公司</td></tr>
+        <tr><td>microVM 可跨公司</td><td>独立内核，才允许混跑</td></tr>
+        <tr><td>个人 Worker 只接本人</td><td><code>none</code> 级只用于注册人自己的任务，默认公司关闭</td></tr>
+        <tr><td>运行记录隔离级别</td><td>任务、对话的运行日志里带上本次用的隔离级别</td></tr>
+      </tbody>
+    </table></div>
+    <div class="note">这与 Worker 文档的 W8「接沙箱插件与模型网关」是同一件事：Sandbox 是 Worker 的一个能力，路由只是按能力选机器。</div>
+  </section>
+
+  <section id="s12">
+    <h2><span class="num">12</span>配置与降级</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>配置</th><th>取值</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td><code>superagent.worker.sandbox</code></td><td><code>auto</code> / <code>bwrap</code> / <code>docker</code> / <code>microvm</code> / <code>off</code></td><td>当前只有 <code>auto</code> / <code>bwrap</code> / <code>docker</code> / <code>off</code>；<code>bwrap</code> 和 <code>docker</code> 是强制，探测失败拒绝启动</td></tr>
+        <tr><td>公司最低隔离级别</td><td><code>none</code> / <code>bwrap</code> / <code>docker</code> / <code>microvm</code></td><td>系统设置里的公司策略；个人 Worker 是否可用也受它约束</td></tr>
+        <tr><td>Worker 声明的能力</td><td><code>isolation</code></td><td>注册时上报，路由据此过滤</td></tr>
+      </tbody>
+    </table></div>
+    <div class="stack-text prose">
+      <p><b>降级规则</b>：<code>auto</code> 在共享服务器上应被视为「不可用就告警」而不是「悄悄换成 none」；生产部署建议直接配成强制级别。探测失败（bwrap 不能建命名空间、Docker daemon 不在、microVM 设备缺失）都要写日志和事件，并在「执行机器」页面上显示。</p>
+    </div>
+  </section>
+
+  <section id="s13">
+    <h2><span class="num">13</span>实施步骤</h2>
+    <ol class="phases">
+      <li><span class="ph">P1</span><div><b>收敛现状</b><span>抽出 <code>Sandbox</code> 接口与 <code>none</code> / <code>bwrap</code> 两个实现；macOS 明确记录 Claude/Codex 自带沙箱的能力；补齐隔离测试（见第 14 节）。验收：现有 bubblewrap 行为不变，测试覆盖读不到、写不到、进程随父结束。</span></div></li>
+      <li><span class="ph">P2</span><div><b>Docker</b><span>基础镜像（各 CLI + 运行时）、workspace/状态目录挂载、cgroups 限额、出口白名单代理、暖池；Worker 注册上报 <code>docker</code>，路由只放同公司。验收：同一套隔离测试在 Docker 下通过，内网访问被拒。</span></div></li>
+      <li><span class="ph">P3</span><div><b>microVM</b><span>Firecracker 或 Kata，快照预热；workspace 共享、网络网关；跨公司路由开关。验收：隔离测试通过，冷启动与预热启动的耗时达标。</span></div></li>
+      <li><span class="ph">P4</span><div><b>观测与更多级别</b><span>每次运行记录隔离级别与耗时；gVisor、Kubernetes Pod、Windows（WSL2）按需要接入；模型网关让 Key 不再下发。验收：页面上能按隔离级别筛选运行，降级与拒绝有审计。</span></div></li>
+    </ol>
+  </section>
+
+  <section id="s14">
+    <h2><span class="num">14</span>测试与验收</h2>
+    <div class="stack-text prose">
+      <p>每个 Sandbox 实现跑同一套测试——这是「可插拔」的定义：换实现不改测试。</p>
+    </div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>用例</th><th>期望</th></tr></thead>
+      <tbody>
+        <tr><td>读服务器的密钥/配置文件</td><td>不存在或拒绝</td></tr>
+        <tr><td>读另一家公司的工作区</td><td>不存在或拒绝</td></tr>
+        <tr><td>写工作区之外（家目录、<code>/etc</code>、其他任务目录）</td><td>拒绝</td></tr>
+        <tr><td>写自己的 workspace 与开放目录</td><td>成功</td></tr>
+        <tr><td>访问模型与本平台 MCP</td><td>成功</td></tr>
+        <tr><td>访问内网地址 / 云元数据地址（Docker 起）</td><td>拒绝</td></tr>
+        <tr><td>父进程被杀</td><td>子进程与它起的后台进程一起结束</td></tr>
+        <tr><td>超限（CPU/内存/进程数，Docker 起）</td><td>本次运行被结束，不拖垮宿主</td></tr>
+        <tr><td>运行结束</td><td>容器/VM 与临时目录被清理</td></tr>
+      </tbody>
+    </table></div>
+  </section>
+
+  <section id="s15">
+    <h2><span class="num">15</span>风险与待定</h2>
+    <div class="stack-text prose">
+      <ul>
+        <li><b>macOS 没有强隔离</b>：只能靠 Claude/Codex 自带的沙箱和「只允许这些目录」的约定；它是个人电脑的折中，不能当作共享部署的隔离。</li>
+        <li><b>共享内核</b>：bwrap 和 Docker 都依赖宿主内核，内核漏洞可以逃逸；跨公司混跑必须用 microVM 或 gVisor。</li>
+        <li><b>成本</b>：Docker 起停和 microVM 冷启动都不便宜；暖池能摊薄但要占资源，需要按公司配额取舍。</li>
+        <li><b>会话缓存与隔离</b>：复用会话能省钱，但容器/VM 之间复用会串租户；按「同公司同 workspace」限定。</li>
+        <li><b>bwrap 依赖</b>：需要安装 bubblewrap 并允许非特权 user namespace；某些发行版/内核配置下不可用，必须显式探测。</li>
+        <li><b>待定</b>：Docker 镜像的 CLI 版本如何与控制面保持一致；microVM 的预热池放在 Worker 还是共享；Windows 的默认级别。</li>
+      </ul>
+    </div>
+  </section>
+
+
+  <section id="s16">
+    <h2><span class="num">16</span>落地细节（原《运行时插件与沙箱》）</h2>
+    <div class="stack-text prose">
+      <p>这一节保留原先《运行时插件与沙箱》里的具体决策、接口和运维参数。主文第 1–15 节讲隔离模型；这一节讲怎么落到代码和部署上。原文档已并入本文，不再单独维护。</p>
+    </div>
+
+    <h3>已定决策</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>事项</th><th>决定</th></tr></thead>
+      <tbody>
+        <tr><td>运行时</td><td>Docker、gVisor、microVM 都做成插件，部署方自己选；接口按以后能接 Kubernetes 设计。117 用 gVisor。</td></tr>
+        <tr><td>模型 Key</td><td>模型网关上线前，Key 仍以环境变量进沙箱；每家公司只用自己的 Key，公司之间不串；同公司 Agent 读得到本公司 Key，接受。</td></tr>
+        <tr><td>CLI 版本</td><td>CLI 预装在沙箱镜像里，由平台统一发布；用沙箱运行时时，公司管理员不能安装、升级 CLI；本机进程运行时保留安装功能（开发用）。</td></tr>
+        <tr><td>沙箱归谁</td><td>按工作区主人：对话跑在 Agent 所有者的沙箱里（协作 Agent 的其他成员发起的一轮也是）；任务跑在任务发起人的沙箱里，子任务跟主任务一样。</td></tr>
+        <tr><td>资源</td><td>见本节「资源与回收」。</td></tr>
+        <tr><td>默认开关</td><td>上线时默认仍是本机进程，配置打开才用沙箱；开发环境始终用本机进程。</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>117 的条件</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>项</th><th>情况（2026-11-10 只读查看）</th><th>结论</th></tr></thead>
+      <tbody>
+        <tr><td>系统</td><td>Ubuntu 22.04，内核 5.15，4 核，15 GB 内存，磁盘剩 42 GB</td><td>够跑 5 个左右同时工作的沙箱</td></tr>
+        <tr><td>Docker</td><td>28.2.2，cgroup v2，overlay2；运行时只有 runc</td><td>Docker 插件可直接用；资源限制可用</td></tr>
+        <tr><td>gVisor</td><td>未安装</td><td>需要装 <code>runsc</code> 并注册为 Docker 运行时；不需要 KVM</td></tr>
+        <tr><td>microVM</td><td>117 本身是 KVM 虚拟机，没有 <code>/dev/kvm</code>，CPU 没暴露虚拟化扩展</td><td>Kata / Firecracker 在 117 上跑不了，需要物理机或开了嵌套虚拟化的云主机</td></tr>
+        <tr><td>代理</td><td>系统级 Clash（127.0.0.1:7890）</td><td>出口代理的上游接它</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>控制面接缝与沙箱管理</h3>
+    <div class="stack-text prose">
+      <p>控制面只依赖一个启动进程的接口，不关心进程跑在本机还是沙箱里：</p>
+    </div>
+    <pre class="code"><code>interface ProcessLauncher {
+    LaunchedProcess launch(LaunchSpec spec);
+}
+
+record LaunchSpec(Owner owner,                 // 公司 + 员工：决定用谁的沙箱
+                  List&lt;String&gt; argv, Map&lt;String, String&gt; env,
+                  Path workdir,                // 控制面看到的工作区路径
+                  List&lt;Path&gt; files) {}         // 运行要读的临时文件（MCP 配置、settings）
+
+interface LaunchedProcess {                    // 和 java.lang.Process 一样用
+    OutputStream stdin(); InputStream stdout(); InputStream stderr();
+    int waitFor(Duration timeout); void destroy();
+}</code></pre>
+    <div class="stack-text prose">
+      <p><code>LocalLauncher</code> 保持现状；<code>SandboxLauncher</code> 找到该员工的沙箱、把路径换成沙箱内路径，交给运行时插件执行；第二步 b 再加 <code>WorkerLauncher</code>，把启动、输入输出、取消搬到长连接上。</p>
+      <p><code>SandboxManager</code>（<code>superagent-sandbox</code>，L1，只依赖 core）负责：按员工找到或拉起沙箱、记最后使用时间、空闲回收、容量控制、服务重启后按标签认领已有沙箱。插件只负责「怎么起一个沙箱、怎么在里面执行命令」。</p>
+    </div>
+
+    <h3>运行时插件</h3>
+    <pre class="code"><code>interface SandboxRuntime {
+    String name();                         // local / docker / gvisor / kata / k8s
+    IsolationLevel isolation();            // NONE · SHARED_KERNEL · STRONG
+    Readiness check();                     // 自检：依赖是否就绪，不就绪的原因
+    Sandbox ensure(SandboxSpec spec);      // 镜像、资源上限、挂载、网络；已存在则复用、停了就启动
+    LaunchedProcess exec(Sandbox s, List&lt;String&gt; argv, Map&lt;String, String&gt; env, String workdir);
+    void stop(Sandbox s);                  // 空闲回收：停掉，保留挂载的数据
+    void remove(Sandbox s);                // 员工离开公司、公司删除时
+    List&lt;Sandbox&gt; adopt();                 // 服务重启后按标签认领
+}</code></pre>
+    <div class="table-wrap"><table>
+      <thead><tr><th>插件</th><th>隔离等级</th><th>宿主机要求</th><th>117</th><th>实现要点</th></tr></thead>
+      <tbody>
+        <tr><td><code>local</code></td><td>NONE</td><td>无</td><td>可用（开发）</td><td>现在的本机进程；只给开发和单人试用，不隔离。</td></tr>
+        <tr><td><code>docker</code></td><td>SHARED_KERNEL</td><td>Docker 20+、cgroup v2</td><td>可用</td><td>容器 + 资源限制 + 只读根文件系统 + 去掉全部 capability + no-new-privileges + 非 root；通过 Docker Engine API 操作，不调命令行。</td></tr>
+        <tr><td><code>gvisor</code></td><td>STRONG</td><td>Docker + <code>runsc</code> 注册为运行时；不需要 KVM</td><td>可用（装 runsc 后）</td><td>和 docker 插件同一份代码，建容器时指定 <code>runtime=runsc</code>；没有 KVM 时用 systrap 模式。</td></tr>
+        <tr><td><code>kata</code>（microVM）</td><td>STRONG</td><td>Docker 或 containerd + Kata；需要 <code>/dev/kvm</code></td><td>不可用</td><td>复用 docker 插件，<code>runtime=kata</code>；底下可选 Firecracker、Cloud Hypervisor 或 QEMU。不单独对接 Firecracker。</td></tr>
+        <tr><td><code>k8s</code>（以后）</td><td>由 RuntimeClass 决定</td><td>Kubernetes 集群</td><td>—</td><td>一个沙箱 = 一个 Pod，RuntimeClass 选 gvisor 或 kata；执行走 Pod exec；工作区用卷。第二步 b 之后才有意义。</td></tr>
+      </tbody>
+    </table></div>
+    <div class="stack-text prose">
+      <p>运行时是部署级配置：<code>superagent.sandbox.runtime = local | docker | gvisor | kata | k8s</code>，默认 <code>local</code>。启动时自检：Docker 连得上、<code>runsc</code> / <code>kata</code> 已注册、需要 KVM 的有 <code>/dev/kvm</code>、镜像拉得到；不满足就报出具体原因并拒绝启动沙箱，不偷偷退回本机进程。混放规则：共享内核的 <code>docker</code> 默认只允许一家公司用这台机器；已有第二家公司时拒绝起沙箱，提示换成 gVisor 或 microVM；可用 <code>superagent.sandbox.allow-shared-kernel-multi-company=true</code> 显式放开。</p>
+    </div>
+
+    <h3>挂载与路径</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>项</th><th>设计</th></tr></thead>
+      <tbody>
+        <tr><td>标识</td><td>每个（公司，员工）一个沙箱，名字 <code>sa-&lt;公司&gt;-&lt;员工 id 前 12 位&gt;</code>，带标签 <code>superagent.company</code>、<code>superagent.user</code>、<code>superagent.image</code>。</td></tr>
+        <tr><td>镜像</td><td>复用 <code>docker/Dockerfile</code> 的 <code>cli-base</code> 阶段（node 24 + Claude Code、Codex、Qwen、Kimi、DeepSeek 等，装在 <code>/opt/cli</code>，非 root uid 10001），加 git、python、uv 和常用 MCP 包缓存；版本随产品发布。</td></tr>
+        <tr><td>挂载</td><td>宿主机 <code>&lt;data&gt;/sandboxes/&lt;公司&gt;/&lt;员工&gt;/work</code> 挂到 <code>/work</code>（全部对话/任务工作区、上传文件、技能）；<code>.../home</code> 挂到 <code>/home/agent</code>（CLI 会话文件、配置）。别的都不挂，尤其不挂 Docker socket。</td></tr>
+        <tr><td>路径换算</td><td>控制面继续用宿主机路径；<code>SandboxLauncher</code> 把工作目录、命令行和环境变量里的宿主机路径换成 <code>/work/...</code>；临时文件（MCP 配置、settings、DeepSeek/Qwen 配置）改写到员工工作区下，不写系统临时目录。</td></tr>
+        <tr><td>执行与令牌</td><td>每次运行在已起的沙箱里执行一次命令（Docker 系是 <code>docker exec -i</code> 的等价 API），stdin/stdout 原样接回控制面；每轮 MCP 令牌、员工连接令牌、本公司模型 Key 以环境变量传给这一次执行，不写进镜像、不留在沙箱文件里。</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>网络与出网</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>项</th><th>设计</th></tr></thead>
+      <tbody>
+        <tr><td>沙箱网络</td><td>每家公司一个 Docker 内部网络（<code>internal</code>，没有到外网的路由）；同公司沙箱在一起，不同公司不通。</td></tr>
+        <tr><td>出口代理</td><td>沙箱唯一能连的地址。先放在控制面进程里，单独监听一个端口（HTTP 代理，支持 CONNECT），只接受来自沙箱网络的连接；第二步 b 随 Worker 搬出去。沙箱里设 <code>HTTP_PROXY</code> / <code>HTTPS_PROXY</code>。</td></tr>
+        <tr><td>拦截规则</td><td>先解析域名，按解析出的 IP 判断，每次重定向、每次连接都重新判断（防 DNS 重绑定）：始终拦截回环、私有网段、链路本地（含 169.254.169.254 元数据）、IPv6 本地和唯一本地地址、控制面其他端口、数据库端口；管理员在「连接」里配置的内网地址自动放行。只放行 HTTP/HTTPS，git 走 HTTPS，不支持 SSH。</td></tr>
+        <tr><td>上游与控制面</td><td>放行的请求交给宿主机已有出网方式（117 上是 Clash 127.0.0.1:7890）；沙箱访问控制面 MCP 也经代理，只放行 MCP 路径并要求单次运行令牌。</td></tr>
+        <tr><td>记录</td><td>每次拦截记一条（公司、员工、目标地址、原因），在运行日志里能看到。</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>资源与回收</h3>
+    <div class="table-wrap"><table>
+      <thead><tr><th>项</th><th>默认值</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td>单个沙箱</td><td>2 核、2 GB 内存（不给 swap）、512 个进程、文件句柄 4096</td><td>一个 Claude Code 加 MCP、npm、构建命令常见 0.5–1.5 GB；2 GB 留余量，跑飞了只杀它自己。</td></tr>
+        <tr><td>工作区磁盘</td><td>每人 5 GB 软上限</td><td>overlay/ext4 没有通用目录配额，先定时统计，超了提示并拒绝新运行。</td></tr>
+        <tr><td>单机容量</td><td>同时运行沙箱数 =（总内存 − 预留）÷ 单沙箱内存；预留默认 4 GB</td><td>117：(15 − 4) ÷ 2 ≈ 5 个。</td></tr>
+        <tr><td>空闲回收</td><td>15 分钟没有执行就停掉（数据保留）</td><td>常驻 Claude Code 进程 10 分钟空闲退出，沙箱再晚一点停；下次用到再启动，Docker 系 1–2 秒。</td></tr>
+        <tr><td>满了怎么办</td><td>先停最久没用的空闲沙箱；没有空闲就排队</td><td>任务本来就排队；对话最多等 60 秒，仍没位置就报「运行环境忙」。</td></tr>
+        <tr><td>删除</td><td>员工移出公司、公司删除时删沙箱和数据目录</td><td>避免残留别人的工作区。</td></tr>
+      </tbody>
+    </table></div>
+    <div class="stack-text prose"><p>这些都做成部署级配置，117 先用默认值，跑一段看实际占用再调。</p></div>
+
+    <h3>要搬进沙箱的调用</h3>
+    <div class="stack-text prose"><p>凡是会执行 CLI 或第三方命令的地方，都改用 <code>ProcessLauncher</code>。不属于任何员工的调用，跑在这家公司的「系统沙箱」里（员工 id 固定为 <code>system</code>，不挂任何员工的工作区）。</p></div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>调用</th><th>现在在哪</th><th>改为在谁的沙箱</th></tr></thead>
+      <tbody>
+        <tr><td>对话每一轮（含常驻 Claude Code、换模型重试）</td><td><code>ClaudeCliAgentRunner</code>、<code>CodexCliAgentRunner</code>、<code>JsonLineCliRunner</code> 及其子类</td><td>Agent 所有者</td></tr>
+        <tr><td>任务、复杂任务子任务、编码流程</td><td>同上，经 <code>TaskService</code></td><td>任务发起人</td></tr>
+        <tr><td>SuperAgent 对话和后台轮</td><td>同上，经 <code>SuperAgentService</code></td><td>SuperAgent 所属员工</td></tr>
+        <tr><td>记忆整理、文件打标签、任务选模型、任务打标签</td><td><code>AgentMemoryService</code>、<code>FileTagger</code>、<code>ModelCall</code></td><td>相关员工；没有员工的走系统沙箱</td></tr>
+        <tr><td>模型检测、Key 检测、模型列表</td><td><code>ProviderInferenceProbe</code>、<code>ProviderModelFetcher</code>、<code>ProviderProbe</code></td><td>公司的系统沙箱（用公司的 Key）</td></tr>
+        <tr><td>连接的「能力」列表（stdio 连接）</td><td><code>McpClient</code> 在控制面本机起管理员配置的命令</td><td>查看的员工；HTTP 连接仍由控制面直接请求，但同样过出网检查</td></tr>
+        <tr><td>安装、升级 CLI 和 Node</td><td><code>ProviderService</code>、<code>NodeRuntimeService</code></td><td>沙箱运行时下关闭（版本跟镜像走），本机进程运行时保留</td></tr>
+        <tr><td>CLI 配置写入</td><td>公司凭据按次传入运行进程，不写宿主机 CLI 配置</td><td>需要的配置写进员工沙箱的 HOME</td></tr>
+      </tbody>
+    </table></div>
+
+    <h3>控制面直读工作区的防护</h3>
+    <div class="stack-text prose">
+      <p>控制面还会直接读写挂载出来的工作区（送附件、<code>file_get</code>、<code>file_save</code>、安装技能、写 <code>output.md</code>）。沙箱里的 Agent 能在工作区放任何东西，所以控制面按「目录内容不可信」处理：</p>
+      <ul>
+        <li><b>符号链接</b>：读之前解析真实路径，必须仍在员工工作区内，否则拒绝；写时不跟随链接（<code>NOFOLLOW</code>），目标已存在且是链接就拒绝。</li>
+        <li><b>特殊文件</b>：只处理普通文件和目录，跳过设备文件、命名管道、套接字。</li>
+        <li><b>大小</b>：读入前先看大小，超上限拒绝，防止一个巨大文件拖垮控制面。</li>
+        <li><b>属主</b>：沙箱内是 uid 10001；控制面写进工作区的文件要能被它读写（目录统一属于 10001，写完设属主或组权限）。</li>
+      </ul>
+      <p>第二步 b 改为文件走协议后，这些检查移到 Worker 里，控制面不再碰工作区路径。</p>
+    </div>
+
+    <h3>实施步骤与验收</h3>
+    <div class="stack-text prose"><p>原文档的 S1–S9 与契约测试、隔离测试一并保留；主文第 13–14 节讲原则，这里给落地顺序：</p></div>
+    <ol class="steps">
+      <li><b>S1 切出启动进程的接缝</b>：core 加 <code>ProcessLauncher</code>，所有起进程的地方改用它；<code>LocalLauncher</code> 保持现状；临时文件改写到工作区下。</li>
+      <li><b>S2 沙箱管理与本机插件</b>：<code>superagent-sandbox</code> 模块、<code>SandboxRuntime</code>、<code>SandboxManager</code>、路径换算、<code>local</code> 插件、配置开关与自检。</li>
+      <li><b>S3 沙箱镜像</b>：<code>docker/Dockerfile</code> 加 <code>sandbox</code> 阶段（基于 <code>cli-base</code>），预装工具和 MCP 包缓存。</li>
+      <li><b>S4 Docker 和 gVisor 插件</b>：通过 Docker Engine API 建容器、加资源限制和安全选项、执行、回收、按标签认领；gVisor 只换运行时名。</li>
+      <li><b>S5 网络与出口代理</b>：每公司内部网络、控制面出口代理和拦截规则、MCP 入口经代理、拦截记录进运行日志。</li>
+      <li><b>S6 其余调用搬进沙箱</b>：模型检测、Key 检测、模型列表、记忆整理、打标签、选模型、连接能力列表；沙箱运行时下关闭 CLI 安装。</li>
+      <li><b>S7 工作区防护与隔离测试</b>：符号链接、特殊文件、大小、属主处理；隔离测试套件在 docker 和 gvisor 上都通过。</li>
+      <li><b>S8 上 117</b>：装 <code>runsc</code> 并注册到 Docker；拉镜像；配置 <code>runtime=gvisor</code>、容量 5；先只开给自己的组织跑一段。</li>
+      <li><b>S9 microVM（Kata）插件</b>：参数和自检，测试在有 KVM 的机器上跑；117 用不上，给私有化和以后的物理机节点准备。</li>
+    </ol>
+    <div class="stack-text prose"><p>验收沿用第 14 节的契约测试和隔离测试：同一套用例跑每个插件；两家公司、各两个员工，读不到彼此的工作区和 HOME、看不到彼此进程、连不上数据库/元数据/私有网段、环境变量里没有别家公司的 Key、超限只杀自己的沙箱、符号链接越界被拒。</p></div>
+  </section>
+
+  <footer class="doc-foot">
+    <span>运行时隔离 · v0.2</span><span>与《Worker 与路由》配套阅读</span>
+  </footer>
+</div>
+<script src="nav.js"></script>
+</body>
+</html>

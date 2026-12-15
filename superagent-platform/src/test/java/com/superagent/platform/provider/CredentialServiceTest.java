@@ -63,8 +63,17 @@ class CredentialServiceTest {
     /** Keys listed in {@code down} fail their check (e.g. quota exhausted); the rest answer. */
     private static class FakeProbe extends ProviderInferenceProbe {
         final Set<String> down = new HashSet<>();
+        /** Held open to keep a check in flight (what the page shows as "checking"). */
+        volatile java.util.concurrent.CountDownLatch gate;
         FakeProbe(Path tmp) { super(new ProviderProbe(new CliPaths(tmp.resolve("node").toString()))); }
         @Override public void check(String key, String model, RunCredential c) throws IOException {
+            if (gate != null) {
+                try {
+                    gate.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
             if (c != null && down.contains(c.apiKey())) {
                 throw new IOException("HTTP 429: quota exceeded");
             }
@@ -78,6 +87,29 @@ class CredentialServiceTest {
     Path tmp;
 
     @Test
+    void codexUsesOnlyAKeyCheckedForTheModelOrAnActuallySignedInLocalLogin() {
+        var svc = new CredentialService(new InMemoryPool(), mock(ModelProviderStore.class),
+                new SecretCipher("", tmp.resolve("routing.key").toString()), new FakeProbe(tmp), null);
+        var keys = mock(com.superagent.platform.apikey.ApiKeyService.class);
+        svc.setApiKeys(keys);
+        var providers = mock(ProviderService.class);
+        @SuppressWarnings("unchecked")
+        org.springframework.beans.factory.ObjectProvider<ProviderService> lookup = mock(org.springframework.beans.factory.ObjectProvider.class);
+        when(lookup.getIfAvailable()).thenReturn(providers);
+        svc.setModelProviders(lookup);
+        org.springframework.test.util.ReflectionTestUtils.setField(svc, "codexCliLogin", true);
+        when(providers.localLogins()).thenReturn(List.of(new ProviderService.LocalLogin("codex", false)));
+        assertThatThrownBy(() -> svc.current("codex", "gpt-6.1-terra"))
+                .isInstanceOf(CredentialService.NoCompanyKeyException.class);
+        when(providers.localLogins()).thenReturn(List.of(new ProviderService.LocalLogin("codex", true)));
+        assertThat(svc.current("codex", "gpt-6.1-terra").credential()).isNull();
+        var credential = new RunCredential("pool:verified", "https://relay.example/v1", "key", true);
+        when(keys.poolCredential("codex", "gpt-6.1-terra"))
+                .thenReturn(Optional.of(new com.superagent.platform.apikey.ApiKeyService.PoolCredential("verified", "openai", credential)));
+        assertThat(svc.current("codex", "gpt-6.1-terra").credential()).isEqualTo(credential);
+    }
+
+    @Test
     void machineLoginsAreOptInPerCliAndCompanyKeyTakesPriority() {
         InMemoryPool pool = new InMemoryPool();
         ModelProviderStore providers = mock(ModelProviderStore.class);
@@ -89,6 +121,8 @@ class CredentialServiceTest {
         org.springframework.test.util.ReflectionTestUtils.setField(svc, "codexCliLogin", true);
         assertThat(svc.canChoose("codex")).isTrue();
         assertThat(svc.current("codex").credential()).isNull();
+        // The machine's login is the operator's: another company never runs on it.
+        assertThat(com.superagent.core.tenant.TenantContext.call("acme", () -> svc.canChoose("codex"))).isFalse();
         assertThatThrownBy(() -> svc.current("claude")).isInstanceOf(CredentialService.NoCompanyKeyException.class);
         svc.add("codex", new CredentialRequests.Save("company", "", "test-company-key", false, null));
         assertThat(svc.current("codex").credential().apiKey()).isEqualTo("test-company-key");
@@ -104,7 +138,7 @@ class CredentialServiceTest {
     void runsUseTheBestHealthyKeyFailOverOnAnEndpointErrorAndReturnOnceItRecovers() {
         InMemoryPool pool = new InMemoryPool();
         ModelProviderStore providers = mock(ModelProviderStore.class);
-        when(providers.findByKey(anyString())).thenReturn(Optional.of(new ModelProvider("p", "claude", true, true,
+        when(providers.findByKey(anyString())).thenReturn(Optional.of(new ModelProvider("p", "claude", true, true, true,
                 null, null, "ok", null, "[{\"id\":\"claude-x\",\"inferStatus\":\"ok\"}]", null, null, Instant.now(), Instant.now())));
         FakeProbe probe = new FakeProbe(tmp);
         CredentialService svc = new CredentialService(pool, providers,
@@ -142,6 +176,28 @@ class CredentialServiceTest {
         svc.checkAll();
         assertThat(svc.current("claude").id()).isEqualTo(main);
         assertThat(pool.find(relay).orElseThrow().status()).isEqualTo(ProviderCredential.ERROR);
+    }
+
+    @Test
+    void aKeyBeingCheckedSaysSoUntilItsAnswerIsIn() throws Exception {
+        InMemoryPool pool = new InMemoryPool();
+        FakeProbe probe = new FakeProbe(tmp);
+        CredentialService svc = new CredentialService(pool, mock(ModelProviderStore.class),
+                new SecretCipher("", tmp.resolve("secret.key").toString()), probe, null);
+
+        var gate = new java.util.concurrent.CountDownLatch(1);
+        probe.gate = gate;
+        String id = svc.add("deepseek", new CredentialRequests.Save("官方", "", "sk-deepseek-checking-0001", false, null)).id();
+
+        // The page opens right away: the entry says it is being checked, not "not checked".
+        assertThat(svc.list("deepseek")).singleElement().satisfies(k -> {
+            assertThat(k.id()).isEqualTo(id);
+            assertThat(k.checking()).isTrue();
+        });
+
+        gate.countDown();
+        svc.awaitChecks();
+        assertThat(svc.list("deepseek")).singleElement().satisfies(k -> assertThat(k.checking()).isFalse());
     }
 
     @Test
@@ -185,6 +241,18 @@ class CredentialServiceTest {
         assertThat(afterDelete.found()).isEqualTo(1);          // found on the machine
         assertThat(afterDelete.added()).isZero();              // but a deleted key stays deleted
         assertThat(afterDelete.deleted()).isEqualTo(1);        // and the admin is told it was a deleted one
+
+        // The server's own keys are the operator's: a self-registered company can't import them.
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> com.superagent.core.tenant.TenantContext.call("acme",
+                () -> svc.importMachine("claude"))).isInstanceOf(MachineImportForbiddenException.class);
+
+        // A stored key never follows a new address unless it is typed again (else it'd be sent wherever that points).
+        String own = svc.add("claude", new CredentialRequests.Save("own", "", "sk-ant-own-key-0000003", false, null)).id();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> svc.update("claude", own,
+                new CredentialRequests.Save(null, "https://attacker.example", "", null, null)))
+                .hasMessageContaining("重新填写 Key");
+        assertThat(svc.update("claude", own, new CredentialRequests.Save("renamed", "", "", null, null)).label())
+                .isEqualTo("renamed"); // same address: the stored key stays
     }
 
     /** A model the endpoint retired must not fail the key: the check moves on to the next model. */
@@ -193,7 +261,7 @@ class CredentialServiceTest {
         InMemoryPool pool = new InMemoryPool();
         ModelProviderStore providers = mock(ModelProviderStore.class);
         String models = "[{\"id\":\"retired-model\",\"inferStatus\":\"error\"},{\"id\":\"live-model\",\"inferStatus\":\"error\"}]";
-        when(providers.findByKey("claude")).thenReturn(Optional.of(new ModelProvider("p1", "claude", true, true,
+        when(providers.findByKey("claude")).thenReturn(Optional.of(new ModelProvider("p1", "claude", true, true, true,
                 null, null, "ok", Instant.now(), models, null, Instant.now(), Instant.now(), Instant.now())));
         MachineCredentials machine = new MachineCredentials(Map.<String, String>of()::get, tmp.resolve("claude"), tmp.resolve("codex"));
         CredentialService svc = new CredentialService(pool, providers,
@@ -207,6 +275,19 @@ class CredentialServiceTest {
                 }, machine);
 
         CredentialDto added = svc.add("claude", new CredentialRequests.Save("k", "", "sk-test-000001", false, null));
+        ProviderCredential checked = svc.check(pool.find(added.id()).orElseThrow());
+        assertThat(checked.status()).isEqualTo(ProviderCredential.OK);
+    }
+
+    @Test
+    void vendorKeyCheckWithNoModelListDoesNotNpe() {
+        InMemoryPool pool = new InMemoryPool();
+        ModelProviderStore providers = mock(ModelProviderStore.class);
+        when(providers.findByKey("deepseek")).thenReturn(Optional.empty());
+        CredentialService svc = new CredentialService(pool, providers,
+                new SecretCipher("", tmp.resolve("secret.key").toString()), new FakeProbe(tmp), null);
+        CredentialDto added = svc.add("deepseek",
+                new CredentialRequests.Save("ds", "", "sk-deepseek-test-000001", true, null));
         ProviderCredential checked = svc.check(pool.find(added.id()).orElseThrow());
         assertThat(checked.status()).isEqualTo(ProviderCredential.OK);
     }

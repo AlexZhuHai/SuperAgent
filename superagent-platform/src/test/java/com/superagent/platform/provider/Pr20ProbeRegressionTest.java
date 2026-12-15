@@ -10,10 +10,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Optional;
 
-import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** PR #20 review regressions: version≠key-OK, explicit CLI errors must fail the probe. */
+/**
+ * PR #20 review regressions, on the API-only policy: version output alone never validates a key, and a provider
+ * without an API probe is reported as not checkable instead of being run through its CLI.
+ */
 class Pr20ProbeRegressionTest {
 
     @TempDir
@@ -45,32 +47,17 @@ class Pr20ProbeRegressionTest {
     }
 
     @Test
-    void codebuddyExplicitErrorMustFailProbe() throws Exception {
+    void aCliOnlyProviderIsNotProbed() throws Exception {
         var probe = fake("{\"type\":\"result\",\"is_error\":true,\"result\":\"Unauthorized: invalid key\"}");
         assertThatThrownBy(() -> probe.check("codebuddy", "auto", new RunCredential("c", null, "invalid", false)))
-                .isInstanceOf(IOException.class)
-                .hasMessageContaining("Unauthorized");
+                .isInstanceOf(ProviderInferenceProbe.NotCheckableException.class)
+                .hasMessageContaining("API");
     }
 
     @Test
-    void codebuddySuccessStillPasses() throws Exception {
-        var probe = fake("{\"type\":\"result\",\"is_error\":false,\"result\":\"ok\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}");
-        assertThatCode(() -> probe.check("codebuddy", "auto", new RunCredential("c", null, "sk", false)))
-                .doesNotThrowAnyException();
-    }
-
-    @Test
-    void geminiErrorObjectMustFailProbe() throws Exception {
-        var probe = fake("{\"type\":\"result\",\"status\":\"error\",\"error\":{\"message\":\"API key not valid\"}}");
-        assertThatThrownBy(() -> probe.check("gemini", "gemini-2.5-flash", new RunCredential("c", null, "bad", false)))
-                .isInstanceOf(IOException.class)
-                .hasMessageContaining("API key not valid");
-    }
-
-    @Test
-    void geminiUnreadableOutputMustFailProbe() throws Exception {
-        var probe = fake("not-json-at-all");
-        assertThatThrownBy(() -> probe.check("gemini", "gemini-2.5-flash", new RunCredential("c", null, "bad", false)))
-                .isInstanceOf(IOException.class);
+    void geminiIsNotProbedOverTheCliEither() throws Exception {
+        var probe = fake("this CLI must not be run");
+        assertThatThrownBy(() -> probe.check("gemini", "gemini-2.5-flash", new RunCredential("c", null, "sk", false)))
+                .isInstanceOf(ProviderInferenceProbe.NotCheckableException.class);
     }
 }

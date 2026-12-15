@@ -72,11 +72,12 @@ class AutomationServiceTest {
             return id;
         }
         @Override Optional<TaskStatus> status(String taskId) { return Optional.ofNullable(statuses.get(taskId)); }
+        @Override void stop(String taskId, String owner) { statuses.put(taskId, TaskStatus.STOPPED); }
     }
 
     /** Only "claude-good" passed the inference check. */
     private static final class FakeProviders extends ProviderService {
-        FakeProviders() { super(null, null, null, null, null, null); }
+        FakeProviders() { super(null, null, null, null, null); }
         @Override public Optional<String> cliFor(String modelId) {
             return "claude-good".equals(modelId) ? Optional.of("claude") : Optional.empty();
         }
@@ -158,6 +159,37 @@ class AutomationServiceTest {
         assertThat(service.runNow(id, "alice", false).taskId()).isEqualTo("t2");
         assertThat(service.detail(id, "alice", false).runs()).extracting(AutomationRunDto::status)
                 .containsExactlyInAnyOrder("running", "skipped", "needs_confirmation");
+    }
+
+    @Test
+    void parallelRunsStopPilingUpOnceThreeAreUnfinished() {
+        AutomationDto a = service.create(new SaveAutomationRequest("Clock", "Say the time", "recurring", "0 * * * *",
+                null, null, null, "parallel", null), "alice", "manual");
+        for (int i = 0; i < AutomationService.MAX_PARALLEL_RUNS; i++) {
+            assertThat(service.runNow(a.id(), "alice", false).taskId()).isNotNull();
+        }
+        AutomationRunDto fourth = service.runNow(a.id(), "alice", false);
+        assertThat(fourth.taskId()).isNull();
+        assertThat(fourth.status()).isEqualTo("skipped");
+
+        tasks.statuses.put("t1", TaskStatus.DONE); // one finishes: room for another
+        assertThat(service.runNow(a.id(), "alice", false).taskId()).isEqualTo("t4");
+    }
+
+    @Test
+    void pausingStopsTheRunsStillQueuedOrRunning() {
+        AutomationDto a = service.create(new SaveAutomationRequest("Digest", "Summarize", "recurring", "0 9 * * *",
+                null, null, null, "parallel", null), "alice", "manual");
+        service.runNow(a.id(), "alice", false);
+        service.runNow(a.id(), "alice", false);
+        service.runNow(a.id(), "alice", false);
+        tasks.statuses.put("t1", TaskStatus.DONE);
+        tasks.statuses.put("t2", TaskStatus.PENDING);
+
+        service.setEnabled(a.id(), false, "alice", false);
+
+        assertThat(tasks.statuses).containsEntry("t1", TaskStatus.DONE)
+                .containsEntry("t2", TaskStatus.STOPPED).containsEntry("t3", TaskStatus.STOPPED);
     }
 
     @Test

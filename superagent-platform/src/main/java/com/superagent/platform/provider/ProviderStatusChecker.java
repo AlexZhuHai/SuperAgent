@@ -3,6 +3,7 @@ package com.superagent.platform.provider;
 import com.superagent.core.provider.ModelProvider;
 import com.superagent.core.provider.ModelProviderStore;
 import com.superagent.core.tenant.TenantContext;
+import com.superagent.platform.apikey.ApiKeyService;
 import com.superagent.platform.tenant.CompanyService;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
@@ -38,6 +39,7 @@ public class ProviderStatusChecker {
     private final long inferSeconds;
     private final long credentialSeconds;
     private final CredentialService credentials;
+    private final ApiKeyService apiKeys;
     // One thread per cadence: the network refresh and the inference sweep (both slow) must not stall the
     // 3s local probe. ProviderService serializes the row writes, so the cadences can't clobber each other.
     private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(3, r -> {
@@ -47,6 +49,7 @@ public class ProviderStatusChecker {
     });
 
     private final CompanyService companies;
+    private final java.util.Set<String> localCodexReady = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     public ProviderStatusChecker(CompanyService companies,
             ModelProviderStore store,
@@ -56,7 +59,7 @@ public class ProviderStatusChecker {
             @Value("${superagent.provider.checker.latest-interval-seconds:3600}") long latestSeconds,
             @Value("${superagent.provider.checker.infer-interval-seconds:3600}") long inferSeconds,
             @Value("${superagent.provider.checker.credential-interval-seconds:600}") long credentialSeconds,
-            CredentialService credentials) {
+            CredentialService credentials, ApiKeyService apiKeys) {
         this.companies = companies;
         this.store = store;
         this.service = service;
@@ -66,6 +69,7 @@ public class ProviderStatusChecker {
         this.inferSeconds = Math.max(60, inferSeconds);
         this.credentialSeconds = Math.max(60, credentialSeconds);
         this.credentials = credentials;
+        this.apiKeys = apiKeys;
     }
 
     @EventListener(ApplicationReadyEvent.class)
@@ -74,12 +78,17 @@ public class ProviderStatusChecker {
             return;
         }
         scheduler.scheduleWithFixedDelay(() -> companies.forEach(this::refreshLocal), 0, localSeconds, TimeUnit.SECONDS);
-        // Startup: fetch the model list, then probe it right away — waiting a full hourly cycle would leave
-        // every model "not checked" (or stale from before the restart) for an hour.
+        // Startup order is intentional: choose a verified key (or the local Codex login), re-list models through
+        // that credential, then probe them. "Add all runnable" therefore never needs to trust a prior run's key.
         scheduler.execute(() -> companies.forEach(() -> {
+            checkCredentials();
             refreshLatest();
             refreshInference();
         }));
+        // The embedded Worker connects after the server is ready. Keep retrying until the login can be checked,
+        // then refresh once per company; don't repeat paid model checks every polling interval.
+        scheduler.scheduleWithFixedDelay(() -> companies.forEach(this::refreshLocalCodexOnce),
+                0, 30, TimeUnit.SECONDS);
         scheduler.scheduleWithFixedDelay(() -> companies.forEach(this::refreshLatest), latestSeconds, latestSeconds, TimeUnit.SECONDS);
         scheduler.scheduleWithFixedDelay(() -> companies.forEach(this::refreshInference), inferSeconds, inferSeconds, TimeUnit.SECONDS);
         // Every key in the pools, failing ones included: a recovered higher-priority key takes over again.
@@ -87,8 +96,21 @@ public class ProviderStatusChecker {
         log.info("provider checker started (local={}s, latest={}s, infer={}s)", localSeconds, latestSeconds, inferSeconds);
     }
 
+    void refreshLocalCodexOnce() {
+        String company = TenantContext.require();
+        if (localCodexReady.contains(company)) return;
+        try {
+            if (service.refreshLocalLoginWhenReady()) localCodexReady.add(company);
+        } catch (RuntimeException e) {
+            log.warn("local Codex startup refresh failed for company {}; will retry: {}", company, e.getMessage());
+        }
+    }
+
     private void refreshLocal() {
         for (ModelProvider p : store.list()) { // one CLI's failure mustn't leave the others stale
+            if (!p.enabled()) {
+                continue;
+            }
             try {
                 service.refreshLocal(p);
             } catch (RuntimeException e) {
@@ -99,8 +121,10 @@ public class ProviderStatusChecker {
 
     private void refreshLatest() {
         for (ModelProvider p : store.list()) {
+            if (!p.enabled()) {
+                continue;
+            }
             try {
-                service.refreshLatest(p);
                 service.refreshLocal(p);
                 service.refreshModels(p);
             } catch (RuntimeException e) {
@@ -116,12 +140,16 @@ public class ProviderStatusChecker {
 
     private void refreshInference() {
         boolean reached = true;
-        try {
-            for (ModelProvider p : store.list()) {
+        for (ModelProvider p : store.list()) {
+            if (!p.enabled()) continue;
+            try {
                 reached &= service.refreshInference(p);
+            } catch (CredentialService.NoCompanyKeyException e) {
+                // A key may disappear while a sweep is running; there is nothing to retry for this CLI.
+                log.debug("provider {} has no credential for model checks", p.providerKey());
+            } catch (RuntimeException e) {
+                log.warn("provider {} inference check failed: {}", p.providerKey(), e.getMessage());
             }
-        } catch (RuntimeException e) {
-            log.warn("provider inference check failed (will retry): {}", e.getMessage());
         }
         String company = TenantContext.require();
         if (!reached && retryPending.add(company)) {
@@ -135,9 +163,14 @@ public class ProviderStatusChecker {
 
     private void checkCredentials() {
         try {
+            apiKeys.checkAll();
+        } catch (RuntimeException e) {
+            log.warn("API key check failed (will retry)", e);
+        }
+        try {
             credentials.checkAll();
         } catch (RuntimeException e) {
-            log.warn("credential check failed (will retry): {}", e.getMessage());
+            log.warn("legacy credential check failed (will retry)", e); // the stack: a bare message is often null
         }
     }
 

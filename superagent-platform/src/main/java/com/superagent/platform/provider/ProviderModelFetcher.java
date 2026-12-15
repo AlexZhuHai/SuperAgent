@@ -6,7 +6,6 @@ import com.superagent.api.provider.ProviderModelDto;
 import com.superagent.runtime.cli.QoderCliAgentRunner;
 import org.springframework.stereotype.Component;
 
-import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
@@ -15,16 +14,16 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -121,28 +120,28 @@ public class ProviderModelFetcher {
         if (credential == null) {
             throw new IOException("请先在 API Key 页配置 Key");
         }
-        Path bin = probe.findBinary("gemini").orElseThrow(() -> new IOException("gemini is not installed"));
-        Path home = java.nio.file.Files.createTempDirectory("sa-gemini-models-");
-        try {
-            java.nio.file.Files.createDirectories(home.resolve(".gemini"));
-            java.nio.file.Files.writeString(home.resolve(".gemini").resolve("settings.json"), "{\"mcpServers\":{}}");
-            ProcessBuilder pb = new ProcessBuilder(bin.toString(), "--list-models", "-o", "json")
-                    .redirectError(ProcessBuilder.Redirect.DISCARD);
-            pb.environment().put("PATH", String.join(File.pathSeparator, probe.searchPath()));
-            pb.environment().put("HOME", home.toString());
-            pb.environment().put("GEMINI_CLI_HOME", home.toString());
-            pb.environment().put("GEMINI_API_KEY", credential.apiKey());
+        ProviderProbe.Cli bin = probe.require("gemini");
+        {
+            // A home of its own in the run's directory on the machine that runs it, gone when the listing ends.
+            String home = com.superagent.core.process.Placeholders.run("home");
+            java.util.Map<String, String> env = new java.util.LinkedHashMap<>();
+            env.put("HOME", home);
+            env.put("GEMINI_CLI_HOME", home);
+            env.put("GEMINI_API_KEY", credential.apiKey());
             if (credential.baseUrl() != null && !credential.baseUrl().isBlank()) {
-                pb.environment().put("GOOGLE_GEMINI_BASE_URL", credential.baseUrl().strip());
+                env.put("GOOGLE_GEMINI_BASE_URL", credential.baseUrl().strip());
             }
-            Process p = pb.start();
-            CompletableFuture<byte[]> stdout = CompletableFuture.supplyAsync(() -> readAll(p.getInputStream()));
-            if (!p.waitFor(60, TimeUnit.SECONDS)) {
-                p.destroyForcibly();
+            com.superagent.core.process.LaunchedProcess p = com.superagent.runtime.process.Processes.launcher().launch(
+                    probe.spec(bin, List.of("--list-models", "-o", "json")).stderr(com.superagent.core.process.LaunchSpec.Output.DISCARD)
+                            .env(env).stage(new com.superagent.core.process.StagedFile(home + "/.gemini/settings.json",
+                                    "{\"mcpServers\":{}}".getBytes(StandardCharsets.UTF_8))));
+            CompletableFuture<byte[]> stdout = CompletableFuture.supplyAsync(() -> readAll(p.stdout()));
+            if (!p.waitFor(java.time.Duration.ofSeconds(60))) {
+                p.kill();
                 throw new IOException("gemini --list-models timed out after 60s");
             }
-            if (p.exitValue() != 0) {
-                throw new IOException("gemini --list-models exited with " + p.exitValue());
+            if (p.exitCode() != 0) {
+                throw new IOException("gemini --list-models exited with " + p.exitCode());
             }
             String out = new String(stdout.join(), StandardCharsets.UTF_8).strip();
             JsonNode root = mapper.readTree(out.isEmpty() ? "[]" : out);
@@ -167,12 +166,6 @@ public class ProviderModelFetcher {
             }
             models.sort(Comparator.comparing(ProviderModelDto::id));
             return new Result(models, "gemini --list-models");
-        } finally {
-            try (var paths = java.nio.file.Files.walk(home)) {
-                paths.sorted(Comparator.reverseOrder()).forEach(path -> path.toFile().delete());
-            } catch (IOException ignored) {
-                // temp cleaner
-            }
         }
     }
 
@@ -208,11 +201,11 @@ public class ProviderModelFetcher {
         if (credential == null) {
             throw new IOException("请先在 API Key 页配置 Key");
         }
-        Path bin = probe.findBinary("qoderclicn").orElseThrow(() -> new IOException("qoderclicn is not installed"));
+        ProviderProbe.Cli bin = probe.require("qoderclicn");
         java.util.Map<String, String> env = qoderEnv(credential);
         String out;
         try {
-            out = run(List.of(bin.toString(), "--list-models"), 60, env);
+            out = run(bin, List.of("--list-models"), 60, env, false);
         } catch (IOException e) {
             throw qoderFailure(e);
         }
@@ -308,6 +301,15 @@ public class ProviderModelFetcher {
         String url = access.modelsUrl(providerKey);
         HttpResponse<String> resp = http.send(access.authorizeBearer(HttpRequest.newBuilder(URI.create(url))
                 .timeout(Duration.ofSeconds(20)).GET()).build(), HttpResponse.BodyHandlers.ofString());
+        if (resp.statusCode() == 404) {
+            // A custom gateway usually serves the OpenAI catalog at /v1/models, while a vendor base may omit /v1.
+            String v1 = v1ModelsUrl(url);
+            if (v1 != null) {
+                url = v1;
+                resp = http.send(access.authorizeBearer(HttpRequest.newBuilder(URI.create(url))
+                        .timeout(Duration.ofSeconds(20)).GET()).build(), HttpResponse.BodyHandlers.ofString());
+            }
+        }
         if (resp.statusCode() != 200) {
             throw new IOException("GET " + url + " returned HTTP " + resp.statusCode());
         }
@@ -322,16 +324,80 @@ public class ProviderModelFetcher {
         return new Result(out, "GET " + url);
     }
 
+    /** {@code http://host/models} → {@code http://host/v1/models}; null when the URL already carries a version. */
+    private static String v1ModelsUrl(String url) {
+        try {
+            URI u = URI.create(url);
+            String path = u.getPath() == null ? "" : u.getPath();
+            if (path.endsWith("/models") && !path.contains("/v1/")) {
+                return u.getScheme() + "://" + u.getRawAuthority() + "/v1/models";
+            }
+        } catch (RuntimeException ignored) {
+            // not a URL: keep the original failure
+        }
+        return null;
+    }
+
     // --- codex ---
 
+    /**
+     * Codex pointed at a relay / gateway: the endpoint's own list is the truth. Codex's built-in catalogue is
+     * OpenAI's, so using it would hide what the relay actually serves — and nothing could be picked for a run
+     * through it. The endpoint's ids keep the catalogue's metadata where the CLI knows them.
+     */
     private Result fetchCodex(com.superagent.core.chat.RunCredential credential) throws IOException, InterruptedException {
-        Path codex = probe.findBinary("codex").orElseThrow(() -> new IOException("codex is not installed"));
-        List<String> argv = new ArrayList<>(List.of(codex.toString(), "debug", "models"));
+        if (customBase("codex", credential)) {
+            Result remote = fetchVendor("codex", credential);
+            if (remote.models().isEmpty()) {
+                // Some relays take no model list: fall back to what the CLI knows rather than leaving the page empty.
+                try {
+                    Result catalogue = fetchCodexCatalogue(credential);
+                    return new Result(catalogue.models(), catalogue.source() + "（端点没有模型列表）");
+                } catch (IOException e) {
+                    return remote; // no CLI either: the caller keeps whatever it had
+                }
+            }
+            return new Result(withCodexCatalogue(remote.models(), credential), remote.source());
+        }
+        return fetchCodexCatalogue(credential);
+    }
+
+    private List<ProviderModelDto> withCodexCatalogue(List<ProviderModelDto> models,
+                                                      com.superagent.core.chat.RunCredential credential) {
+        try {
+            Map<String, ProviderModelDto> known = new HashMap<>();
+            fetchCodexCatalogue(credential).models().forEach(m -> known.put(m.id(), m));
+            return models.stream().map(m -> known.getOrDefault(m.id(), m)).toList();
+        } catch (IOException e) {
+            return models; // no CLI on this host to enrich from; the endpoint's list stands on its own
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return models;
+        }
+    }
+
+    /** True when the credential points somewhere other than the provider's own default endpoint (a relay/gateway). */
+    private static boolean customBase(String providerKey, com.superagent.core.chat.RunCredential credential) {
+        if (credential == null || credential.baseUrl() == null || credential.baseUrl().isBlank()) {
+            return false;
+        }
+        String fallback = com.superagent.core.provider.ProviderCatalog.find(providerKey)
+                .map(e -> e.access().defaultBaseUrl()).orElse(null);
+        return fallback == null || !stripSlash(credential.baseUrl()).equals(stripSlash(fallback));
+    }
+
+    private static String stripSlash(String url) {
+        return url.strip().replaceAll("/+$", "");
+    }
+
+    private Result fetchCodexCatalogue(com.superagent.core.chat.RunCredential credential) throws IOException, InterruptedException {
+        ProviderProbe.Cli codex = probe.require("codex");
+        List<String> argv = new ArrayList<>(List.of("debug", "models"));
         if (credential != null) {
             // Like a run: a hand-set provider in the machine's config.toml (or a broken one) mustn't decide the list.
             argv.addAll(List.of("-c", "model_provider=\"openai\""));
         }
-        JsonNode root = mapper.readTree(run(argv, 60, credential == null));
+        JsonNode root = mapper.readTree(run(codex, argv, 60, java.util.Map.of(), credential == null));
         List<ProviderModelDto> out = new ArrayList<>();
         for (JsonNode m : root.path("models")) {
             if ("hide".equals(m.path("visibility").asText())) {
@@ -466,11 +532,11 @@ public class ProviderModelFetcher {
     /** Effort levels the installed Claude Code accepts, parsed from its own --help (empty if unavailable). */
     private List<String> claudeCliEfforts() {
         try {
-            Path claude = probe.findBinary("claude").orElse(null);
+            ProviderProbe.Cli claude = probe.find("claude").orElse(null);
             if (claude == null) {
                 return List.of();
             }
-            Matcher m = CLI_EFFORT_HELP.matcher(run(List.of(claude.toString(), "--help"), 15));
+            Matcher m = CLI_EFFORT_HELP.matcher(run(claude, List.of("--help"), 15, java.util.Map.of(), false));
             if (!m.find()) {
                 return List.of();
             }
@@ -486,43 +552,23 @@ public class ProviderModelFetcher {
     // --- helpers ---
 
     /**
-     * Runs argv (no shell) and returns stdout. stdout is drained concurrently with the wait,
-     * because a large output (codex's catalogue is ~600KB) would otherwise fill the pipe and hang.
+     * Runs {@code cli} (no shell) on its machine and returns stdout. stdout is drained concurrently with the wait,
+     * because a large output (codex's catalogue is ~600KB) would otherwise fill the pipe and hang. {@code env}: what
+     * the CLI authenticates with, such as Qoder's personal access token.
      */
-    private String run(List<String> argv, int timeoutSeconds) throws IOException, InterruptedException {
-        return run(argv, timeoutSeconds, java.util.Map.of(), false);
-    }
-
-    private String run(List<String> argv, int timeoutSeconds, boolean codexLogin)
-            throws IOException, InterruptedException {
-        return run(argv, timeoutSeconds, java.util.Map.of(), codexLogin);
-    }
-
-    /** Child environment supports CLIs such as Qoder that authenticate through their personal access token. */
-    private String run(List<String> argv, int timeoutSeconds, java.util.Map<String, String> env)
-            throws IOException, InterruptedException {
-        return run(argv, timeoutSeconds, env, false);
-    }
-
-    private String run(List<String> argv, int timeoutSeconds, java.util.Map<String, String> env, boolean codexLogin)
-            throws IOException, InterruptedException {
-        ProcessBuilder pb = new ProcessBuilder(argv).redirectError(ProcessBuilder.Redirect.PIPE);
-        pb.environment().put("PATH", String.join(File.pathSeparator, probe.searchPath()));
-        pb.environment().putAll(env);
-        if (codexLogin) {
-            pb.environment().remove("CODEX_API_KEY");
-            pb.environment().remove("OPENAI_API_KEY");
+    private String run(ProviderProbe.Cli cli, List<String> args, int timeoutSeconds, java.util.Map<String, String> env,
+                       boolean codexLogin) throws IOException, InterruptedException {
+        com.superagent.core.process.LaunchedProcess p = com.superagent.runtime.process.Processes.launcher().launch(probe.spec(cli, args).env(env)
+                .unsetEnv(codexLogin ? List.of("CODEX_API_KEY", "OPENAI_API_KEY") : List.of()));
+        CompletableFuture<byte[]> stdout = CompletableFuture.supplyAsync(() -> readAll(p.stdout()));
+        CompletableFuture<byte[]> stderr = CompletableFuture.supplyAsync(() -> readAll(p.stderr()));
+        if (!p.waitFor(java.time.Duration.ofSeconds(timeoutSeconds))) {
+            p.kill();
+            throw new IOException(cli.command() + " timed out after " + timeoutSeconds + "s");
         }
-        Process p = pb.start();
-        CompletableFuture<byte[]> stdout = CompletableFuture.supplyAsync(() -> readAll(p.getInputStream()));
-        CompletableFuture<byte[]> stderr = CompletableFuture.supplyAsync(() -> readAll(p.getErrorStream()));
-        if (!p.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
-            p.destroyForcibly();
-            throw new IOException(argv.get(0) + " timed out after " + timeoutSeconds + "s");
-        }
-        if (p.exitValue() != 0) {
+        if (p.exitCode() != 0) {
             String why = new String(stderr.join(), StandardCharsets.UTF_8).strip();
-            throw new IOException(String.join(" ", argv.subList(1, argv.size())) + " exited with " + p.exitValue()
+            throw new IOException(String.join(" ", args) + " exited with " + p.exitCode()
                     + (why.isEmpty() ? "" : ": " + (why.length() > 300 ? why.substring(0, 300) : why)));
         }
         return new String(stdout.join(), StandardCharsets.UTF_8);

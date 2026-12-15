@@ -138,6 +138,7 @@ function describeSchedule(a) {
 
 // --- list ---
 function showAutoList() {
+  if (currentView === "automation") setDetailHash("automation", null);
   autoDetailId = null;
   ael2.listView.hidden = false;
   ael2.detailView.hidden = true;
@@ -276,6 +277,7 @@ ael2.back.addEventListener("click", () => { showAutoList(); loadAutomations(); }
 
 // --- detail ---
 async function openAutomation(id, freshToken) {
+  if (currentView === "automation") setDetailHash("automation", id);
   const res = await api.automationDetail(id).catch(() => null);
   const d = res && res.data;
   if (!d) { showAutoList(); return; }
@@ -283,16 +285,24 @@ async function openAutomation(id, freshToken) {
   const a = d.automation;
   ael2.listView.hidden = true;
   ael2.detailView.hidden = false;
-  ael2.dTitle.textContent = a.name;
-  ael2.dMeta.textContent = [L(a.source === "chat" ? "auto.sourceChat" : "auto.sourceManual"), personName(a.owner),
-    L(a.enabled ? "auto.enabled" : "auto.paused")].filter(Boolean).join(" · ");
+  const state = document.createElement("span");
+  state.className = "auto-state" + (a.enabled ? " is-on" : "");
+  state.textContent = L(a.enabled ? "auto.enabled" : "auto.paused");
+  ael2.dTitle.replaceChildren(document.createTextNode(a.name), state);
+  ael2.dMeta.textContent = [L(a.source === "chat" ? "auto.sourceChat" : "auto.sourceManual"), personName(a.owner)]
+    .filter(Boolean).join(" · ");
 
   ael2.dActions.replaceChildren();
-  ael2.dActions.appendChild(enabledSwitch(a));
+  const toggle = document.createElement("div");
+  toggle.className = "auto-toggle";
+  const toggleText = document.createElement("span");
+  toggleText.textContent = L(a.enabled ? "auto.enabled" : "auto.paused");
+  toggle.append(enabledSwitch(a), toggleText);
+  ael2.dActions.appendChild(toggle);
   if (canEditAuto(a)) {
     const run = document.createElement("button");
     run.type = "button";
-    run.className = "btn";
+    run.className = "btn btn--primary";
     run.textContent = L("auto.runNow");
     run.addEventListener("click", () => runAutomationNow(a));
     const edit = document.createElement("button");
@@ -326,21 +336,31 @@ async function openAutomation(id, freshToken) {
       + "  -d '{\"input\": \"" + L("auto.curlInput") + "\"}'";
   }
 
+  const code = text => {
+    const c = document.createElement("code");
+    c.className = "auto-fact__code";
+    c.textContent = text;
+    return c;
+  };
+  const lines = list => list.map(t => { const x = document.createElement("div"); x.textContent = t; return x; });
   const facts = [
     [L("auto.type"), L(a.type === "recurring" ? "auto.typeRecurringLong" : a.type === "once" ? "auto.typeOnceLong" : "auto.typeApi")],
-    [L("auto.colSchedule"), describeSchedule(a) + (a.type === "recurring" ? "  (" + a.cron + ")" : "")],
+    [L("auto.colSchedule"), a.type === "recurring" ? [describeSchedule(a), code(a.cron)] : describeSchedule(a)],
     [L("auto.timezone"), a.timezone],
     [L("auto.colModel"), autoModelLabel(a)],
     [L("auto.overlap"), L(a.overlap === "parallel" ? "auto.overlapParallel" : "auto.overlapSkip")],
-    [L("auto.upcoming"), d.upcoming.length ? d.upcoming.map(formatDateTime).join("  ·  ") : "—"],
+    [L("auto.upcoming"), d.upcoming.length ? lines(d.upcoming.map(formatDateTime)) : "—"],
   ];
-  if (a.type === "api") facts.push([L("auto.endpoint"), "POST " + a.triggerPath]);
-  ael2.facts.replaceChildren(...facts.flatMap(([k, v]) => {
+  if (a.type === "api") facts.push([L("auto.endpoint"), code("POST " + a.triggerPath)]);
+  ael2.facts.replaceChildren(...facts.map(([k, v]) => {
+    const box = document.createElement("div");
+    box.className = "auto-fact";
     const dt = document.createElement("dt");
     dt.textContent = k;
     const dd = document.createElement("dd");
-    dd.textContent = v;
-    return [dt, dd];
+    dd.append(...[].concat(v));
+    box.append(dt, dd);
+    return box;
   }));
   ael2.prompt.textContent = a.prompt;
 
@@ -505,10 +525,12 @@ ael2.form.addEventListener("submit", async e => {
 // (now that admin visibility is known) so a refresh stays on the same page.
 initAuth().then(async ok => {
   if (!ok) return;
-  await loadSystemSettings();  // before agents, so the agent panel shows the effective model
-  loadAgents(true);
-  setView(initialView());
+  await Promise.all([loadSystemSettings(), loadPluginScripts()]);  // settings before agents: the panel shows the effective model
+  const firstView = initialView();
+  loadAgents(firstView !== "projects"); // the Projects page picks the agent its conversation is with
+  setView(firstView);
   if (todoPane.hidden) api.listNotices().then(list => { notices = list || []; updateTodoBadge(); }).catch(() => {});
+  refreshQuota();
 });
 
 // Tasks | Scheduled tasks: two tabs of one page, each its own view (and URL hash).

@@ -21,6 +21,12 @@ class ClaudeStreamParserTest {
                 .get().extracting(ClaudeStreamParser.ParsedEvent::type, ClaudeStreamParser.ParsedEvent::payload)
                 .containsExactly(AgentEventType.SYSTEM, "s1");
 
+        // Claude Code's own compaction (2.1.332 wire format): shown in the chat, with the sizes.
+        assertThat(parser.parse("{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"session_id\":\"s1\","
+                + "\"compact_metadata\":{\"trigger\":\"auto\",\"pre_tokens\":182000,\"post_tokens\":31000}}"))
+                .get().extracting(ClaudeStreamParser.ParsedEvent::type, ClaudeStreamParser.ParsedEvent::payload)
+                .containsExactly(AgentEventType.COMPACTED, "{\"trigger\":\"auto\",\"pre\":182000,\"post\":31000}");
+
         assertThat(parser.parse("{\"type\":\"stream_event\",\"event\":{\"delta\":{\"type\":\"text_delta\","
                 + "\"text\":\"ello\"},\"type\":\"content_block_delta\"}}"))
                 .get().extracting(ClaudeStreamParser.ParsedEvent::type, ClaudeStreamParser.ParsedEvent::payload)
@@ -74,4 +80,16 @@ class ClaudeStreamParserTest {
                 + "\"permission_denials\":[{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"rm -rf build\"}}]}").orElseThrow();
         assertThat(denied.permissionDenials()).containsExactly("Bash: rm -rf build");
     }
+    @Test
+    void completedStreamingUsageReplacesTheInitialOutputCountWithoutDoubleCounting() {
+        parser.parse("{\"type\":\"stream_event\",\"event\":{\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"model\":\"gateway-alias\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}}");
+        parser.parse("{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"model\":\"gateway-alias\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}");
+        parser.parse("{\"type\":\"stream_event\",\"event\":{\"type\":\"message_delta\",\"usage\":{\"output_tokens\":240}}}");
+        var usage = parser.unreportedTokens();
+        assertThat(usage).hasSize(1);
+        assertThat(usage.get(0).input()).isEqualTo(10);
+        assertThat(usage.get(0).output()).isEqualTo(240);
+        assertThat(usage.get(0).model()).isEqualTo("gateway-alias");
+    }
+
 }

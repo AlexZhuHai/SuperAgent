@@ -49,6 +49,14 @@ public class ProjectController {
         return ApiResponse.ok(projects.update(id, auth.getName(), request.name(), request.description()));
     }
 
+    /** Which departments may read the project besides its members (owner). */
+    @PutMapping(ApiPaths.PROJECTS + "/{id}/departments")
+    public ApiResponse<ProjectDto> departments(@PathVariable String id,
+                                               @RequestBody ProjectRequests.Departments request,
+                                               Authentication auth) {
+        return ApiResponse.ok(projects.setDepartments(id, auth.getName(), request.departmentIds()));
+    }
+
     @PostMapping(ApiPaths.PROJECTS + "/{id}/archive")
     public ApiResponse<ProjectDto> archive(@PathVariable String id, Authentication auth) {
         return ApiResponse.ok(projects.archive(id, auth.getName()));
@@ -70,13 +78,6 @@ public class ProjectController {
         return ApiResponse.ok(projects.removeMember(id, auth.getName(), username));
     }
 
-    @PutMapping(ApiPaths.AGENTS + "/{agentId}/project")
-    public ApiResponse<Void> setAgentProject(@PathVariable String agentId, @RequestBody ProjectRequests.AgentProject request,
-                                             Authentication auth) {
-        projects.setAgentProject(agentId, auth.getName(), request.projectId());
-        return ApiResponse.ok(null);
-    }
-
     // --- repositories, brief, memory ---
 
     @GetMapping(ApiPaths.PROJECTS + "/{id}/repos")
@@ -94,6 +95,13 @@ public class ProjectController {
     public ApiResponse<List<ProjectRepoDto>> updateRepo(@PathVariable String id, @PathVariable String repoId,
                                                         @RequestBody ProjectRequests.Repo request, Authentication auth) {
         return ApiResponse.ok(projects.saveRepo(id, auth.getName(), repoId, request));
+    }
+
+    /** Where the caller keeps this repository on their own computer. */
+    @PutMapping(ApiPaths.PROJECTS + "/{id}/repos/{repoId}/my-path")
+    public ApiResponse<List<ProjectRepoDto>> setMyRepoPath(@PathVariable String id, @PathVariable String repoId,
+                                                           @RequestBody ProjectRequests.RepoPath request, Authentication auth) {
+        return ApiResponse.ok(projects.setMyRepoPath(id, auth.getName(), repoId, request));
     }
 
     @DeleteMapping(ApiPaths.PROJECTS + "/{id}/repos/{repoId}")

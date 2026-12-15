@@ -28,8 +28,7 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Asks an MCP server which tools it offers ({@code tools/list}), the standard way, and nothing else: no tool is
- * called, no content read. Speaks the three transports connectors use: a local command (stdio), streamable HTTP,
+ * Discovers and calls MCP tools over a local command (stdio), streamable HTTP,
  * and the older HTTP+SSE.
  */
 @Component
@@ -43,18 +42,65 @@ public class McpClient {
             .followRedirects(HttpClient.Redirect.NORMAL).build();
     private CliPaths cliPaths; // null in tests: the command runs from the process PATH
 
+    private com.superagent.core.worker.CliMachines machines; // null: this server (tests)
+
     @Autowired(required = false)
     void setCliPaths(CliPaths cliPaths) {
         this.cliPaths = cliPaths;
     }
 
+    @Autowired(required = false)
+    void setMachines(com.superagent.core.worker.CliMachines machines) {
+        this.machines = machines;
+    }
+
+    /** Programs a Worker reports having: a server started with one of them goes only to a Worker that has it. */
+    private static final java.util.Set<String> REPORTED = java.util.Set.of("npx", "node");
+
     /** The server's tools, each as it described itself (name, title, description, inputSchema, annotations). */
     public List<JsonNode> listTools(McpServerSpec spec, Duration timeout) throws IOException {
+        return execute(spec, timeout, this::list);
+    }
+
+    public record ToolCallResult(JsonNode structuredContent, String text) {
+        public boolean structured() { return structuredContent != null; }
+    }
+
+    public ToolCallResult callTool(McpServerSpec spec, String toolName, JsonNode args, Duration timeout) throws IOException {
+        return execute(spec, timeout, wire -> {
+            ObjectNode params = json.createObjectNode();
+            params.put("name", toolName);
+            params.set("arguments", args);
+            JsonNode answer = result(wire.request(2, "tools/call", params));
+            if (answer.path("isError").asBoolean(false)) {
+                throw new McpToolException("MCP 工具返回错误：" + answer.path("content"));
+            }
+            if (answer.has("structuredContent")) return new ToolCallResult(answer.get("structuredContent"), null);
+            List<String> texts = new ArrayList<>();
+            for (JsonNode item : answer.path("content")) {
+                if ("text".equals(item.path("type").asText()) && item.path("text").isTextual()) {
+                    String text = item.path("text").asText();
+                    texts.add(text);
+                    try {
+                        JsonNode parsed = json.readTree(text);
+                        if (parsed != null) return new ToolCallResult(parsed, null);
+                    } catch (IOException ignored) {
+                        // Plain text is a valid tool response.
+                    }
+                }
+            }
+            return new ToolCallResult(null, String.join("\n", texts));
+        });
+    }
+
+    private interface Operation<T> { T run(Wire wire) throws IOException; }
+
+    private <T> T execute(McpServerSpec spec, Duration timeout, Operation<T> operation) throws IOException {
         long deadline = System.nanoTime() + timeout.toNanos();
         return switch (spec.transport() == null ? ConnectorTransport.STDIO : spec.transport()) {
-            case STDIO -> stdio(spec, deadline);
-            case HTTP -> streamableHttp(spec, deadline);
-            case SSE -> sse(spec, deadline);
+            case STDIO -> stdio(spec, deadline, operation);
+            case HTTP -> streamableHttp(spec, deadline, operation);
+            case SSE -> sse(spec, deadline, operation);
         };
     }
 
@@ -66,13 +112,17 @@ public class McpClient {
         void notify(String method) throws IOException;
     }
 
-    private List<JsonNode> converse(Wire wire) throws IOException {
+    private <T> T converse(Wire wire, Operation<T> operation) throws IOException {
         ObjectNode init = json.createObjectNode();
         init.put("protocolVersion", PROTOCOL);
         init.putObject("capabilities");
         init.putObject("clientInfo").put("name", "superagent").put("version", "1");
         result(wire.request(1, "initialize", init));
         wire.notify("notifications/initialized");
+        return operation.run(wire);
+    }
+
+    private List<JsonNode> list(Wire wire) throws IOException {
         List<JsonNode> tools = new ArrayList<>();
         String cursor = null;
         for (int page = 0; page < MAX_PAGES; page++) {
@@ -120,42 +170,66 @@ public class McpClient {
 
     // --- stdio: a local command, one JSON message per line ---
 
-    private List<JsonNode> stdio(McpServerSpec spec, long deadline) throws IOException {
+    private <T> T stdio(McpServerSpec spec, long deadline, Operation<T> operation) throws IOException {
         List<String> cmd = new ArrayList<>();
         cmd.add(spec.command());
         cmd.addAll(spec.args() == null ? List.of() : spec.args());
-        ProcessBuilder pb = new ProcessBuilder(cmd).redirectError(ProcessBuilder.Redirect.DISCARD);
-        if (cliPaths != null) {
-            cliPaths.apply(pb);
+        // A connector's server is third-party code: it runs sandboxed like an agent, in a scratch directory of its own
+        // on the machine the company's runs go to (a Worker; this server only when the company's runs stay here).
+        boolean inCompany = com.superagent.core.tenant.TenantContext.current().isPresent();
+        if (!inCompany) {
+            return converse(stdio(com.superagent.core.process.LaunchSpec.of(cmd, null), spec, deadline), operation);
         }
-        if (spec.env() != null) {
-            pb.environment().putAll(spec.env());
-        }
-        Process p = com.superagent.runtime.cli.CliProcesses.track(pb.start());
-        BlockingQueue<JsonNode> incoming = new ArrayBlockingQueue<>(256);
-        Thread reader = new Thread(() -> readLines(p.getInputStream(), incoming), "mcp-list-tools");
-        reader.setDaemon(true);
-        reader.start();
-        OutputStream out = p.getOutputStream();
-        try {
-            return converse(new Wire() {
-                @Override
-                public JsonNode request(int id, String method, JsonNode params) throws IOException {
-                    sendOrExplainExit(out, message(id, method, params), p);
-                    return awaitId(incoming, id, deadline, p);
-                }
-
-                @Override
-                public void notify(String method) throws IOException {
-                    sendOrExplainExit(out, message(null, method, null), p);
-                }
-            });
-        } finally {
-            p.destroyForcibly();
+        String program = java.nio.file.Path.of(spec.command()).getFileName().toString();
+        try (com.superagent.runtime.workspace.Scratch scratch = com.superagent.runtime.workspace.Scratch.open(machines,
+                REPORTED.contains(program) ? program : null, "mcp-")) {
+            com.superagent.core.workspace.WorkspaceRef ws = com.superagent.core.workspace.WorkspaceRef.of(scratch.workspace());
+            return converse(stdio(com.superagent.core.process.LaunchSpec.in(ws, cmd).confined(List.of()), spec, deadline),
+                    operation);
         }
     }
 
-    private void sendOrExplainExit(OutputStream out, JsonNode m, Process p) throws IOException {
+    /** A started server, as the wire its messages go over; it's ended when the conversation with it is. */
+    private interface Started extends Wire, AutoCloseable {
+        @Override
+        void close();
+    }
+
+    private <T> T converse(Started server, Operation<T> operation) throws IOException {
+        try (server) {
+            return converse((Wire) server, operation);
+        }
+    }
+
+    private Started stdio(com.superagent.core.process.LaunchSpec base, McpServerSpec spec, long deadline) throws IOException {
+        com.superagent.core.process.LaunchedProcess p = com.superagent.runtime.process.Processes.launcher().launch(base
+                .findCli(true).env(spec.env() == null ? java.util.Map.of() : spec.env())
+                .stderr(com.superagent.core.process.LaunchSpec.Output.DISCARD));
+        BlockingQueue<JsonNode> incoming = new ArrayBlockingQueue<>(256);
+        Thread reader = new Thread(() -> readLines(p.stdout(), incoming), "mcp-list-tools");
+        reader.setDaemon(true);
+        reader.start();
+        OutputStream out = p.stdin();
+        return new Started() {
+            @Override
+            public JsonNode request(int id, String method, JsonNode params) throws IOException {
+                sendOrExplainExit(out, message(id, method, params), p);
+                return awaitId(incoming, id, deadline, p);
+            }
+
+            @Override
+            public void notify(String method) throws IOException {
+                sendOrExplainExit(out, message(null, method, null), p);
+            }
+
+            @Override
+            public void close() {
+                p.kill();
+            }
+        };
+    }
+
+    private void sendOrExplainExit(OutputStream out, JsonNode m, com.superagent.core.process.LaunchedProcess p) throws IOException {
         try {
             out.write((json.writeValueAsString(m) + "\n").getBytes(StandardCharsets.UTF_8));
             out.flush();
@@ -163,8 +237,8 @@ public class McpClient {
             // A server that exits before reading its first request closes the pipe; reporting
             // "Stream closed" hides the exit code that explains what actually happened.
             try {
-                if (p.waitFor(1, TimeUnit.SECONDS)) {
-                    throw new IOException("MCP 服务启动后就退出了（退出码 " + p.exitValue() + "）", e);
+                if (p.waitFor(java.time.Duration.ofSeconds(1))) {
+                    throw new IOException("MCP 服务启动后就退出了（退出码 " + p.exitCode() + "）", e);
                 }
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
@@ -190,7 +264,7 @@ public class McpClient {
         }
     }
 
-    private static JsonNode awaitId(BlockingQueue<JsonNode> incoming, int id, long deadline, Process p) throws IOException {
+    private static JsonNode awaitId(BlockingQueue<JsonNode> incoming, int id, long deadline, com.superagent.core.process.LaunchedProcess p) throws IOException {
         while (true) {
             JsonNode m;
             try {
@@ -202,15 +276,15 @@ public class McpClient {
             if (m != null && m.path("id").asInt(-1) == id) {
                 return m;
             }
-            if (m == null && p != null && !p.isAlive() && incoming.isEmpty()) {
-                throw new IOException("MCP 服务启动后就退出了（退出码 " + p.exitValue() + "）");
+            if (m == null && p != null && !p.alive() && incoming.isEmpty()) {
+                throw new IOException("MCP 服务启动后就退出了（退出码 " + p.exitCode() + "）");
             }
         }
     }
 
     // --- streamable HTTP: one POST per message; the answer as JSON or as an SSE stream ---
 
-    private List<JsonNode> streamableHttp(McpServerSpec spec, long deadline) throws IOException {
+    private <T> T streamableHttp(McpServerSpec spec, long deadline, Operation<T> operation) throws IOException {
         String[] session = new String[1];
         return converse(new Wire() {
             @Override
@@ -234,7 +308,7 @@ public class McpClient {
                 HttpResponse<InputStream> resp = post(spec, session[0], message(null, method, null), deadline);
                 resp.body().close();
             }
-        });
+        }, operation);
     }
 
     private HttpResponse<InputStream> post(McpServerSpec spec, String session, JsonNode body, long deadline) throws IOException {
@@ -271,7 +345,7 @@ public class McpClient {
 
     // --- HTTP+SSE (older): GET opens the stream, which names where to POST; answers come back on the stream ---
 
-    private List<JsonNode> sse(McpServerSpec spec, long deadline) throws IOException {
+    private <T> T sse(McpServerSpec spec, long deadline, Operation<T> operation) throws IOException {
         HttpRequest.Builder open = HttpRequest.newBuilder(URI.create(spec.url())).timeout(Duration.ofMillis(left(deadline)))
                 .header("accept", "text/event-stream").GET();
         headers(open, spec.headers());
@@ -311,7 +385,7 @@ public class McpClient {
                 public void notify(String method) throws IOException {
                     postSse(spec, postTo, message(null, method, null), deadline);
                 }
-            });
+            }, operation);
         } finally {
             reader.interrupt();
             try {

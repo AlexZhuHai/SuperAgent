@@ -76,6 +76,21 @@ public class CredentialService {
     });
     /** Told when a provider's choice changes, so its model checks re-run against the new endpoint. */
     private final Map<String, Consumer<String>> onSwitch = new ConcurrentHashMap<>();
+    /** Entries whose check is queued or running: the page shows "checking" until each answer is in. */
+    private final Set<String> checking = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    /** The company's shared key pool; null in tests, which then use the per-CLI pool alone. */
+    private com.superagent.platform.apikey.ApiKeyService apiKeys;
+    private org.springframework.beans.factory.ObjectProvider<ProviderService> modelProviders;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setModelProviders(org.springframework.beans.factory.ObjectProvider<ProviderService> providers) {
+        this.modelProviders = providers;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setApiKeys(com.superagent.platform.apikey.ApiKeyService apiKeys) {
+        this.apiKeys = apiKeys;
+    }
 
     /** Which entry a run uses: {@code credential} null = the server's environment / CLI login. */
     public record Choice(RunCredential credential) {
@@ -106,6 +121,11 @@ public class CredentialService {
      * Into an empty pool they go first, so runs keep using what they used before; otherwise last.
      */
     public MachineImport importMachine(String providerKey) {
+        // The server's env and CLI config hold the operator's own keys: only a company running as the operator gets them.
+        com.superagent.core.tenant.TenantContext.require();
+        if (!com.superagent.runtime.cli.CliHomes.runsAsOperator()) {
+            throw new MachineImportForbiddenException();
+        }
         backfillHashes(providerKey);
         java.util.Set<String> known = store.knownKeyHashes(providerKey);
         java.util.Set<String> inPool = store.list(providerKey).stream().map(ProviderCredential::keyHash)
@@ -128,8 +148,8 @@ public class CredentialService {
             int next = store.list(providerKey).stream().mapToInt(ProviderCredential::priority).max().orElse(0) + 1;
             Instant now = Instant.now();
             store.save(new ProviderCredential(UUID.randomUUID().toString(), providerKey, label("本机：" + f.where(), next),
-                    f.baseUrl(), cipher.encrypt(f.apiKey()), f.bearer(), next, true, ProviderCredential.UNKNOWN, null,
-                    null, now, now, ProviderCredential.MACHINE, hash));
+                    baseUrl(providerKey, f.baseUrl()), cipher.encrypt(f.apiKey()), f.bearer(), next, true,
+                    ProviderCredential.UNKNOWN, null, null, now, now, ProviderCredential.MACHINE, hash));
             added++;
             log.info("{}: imported the machine's key from {}", providerKey, f.where());
         }
@@ -164,7 +184,37 @@ public class CredentialService {
 
     /** What runs on {@code providerKey} use now. */
     public Choice current(String providerKey) {
+        // A shared key (one secret, OpenAI and Anthropic endpoints) serves every CLI that speaks its protocol.
+        if (apiKeys != null) {
+            java.util.Optional<com.superagent.platform.apikey.ApiKeyService.PoolCredential> shared =
+                    apiKeys.poolCredential(providerKey);
+            if (shared.isPresent()) {
+                return new Choice(shared.get().credential());
+            }
+        }
         return choose(providerKey, null);
+    }
+
+    /** Resolve Codex credentials for the requested model, never by protocol alone. */
+    public Choice current(String providerKey, String model) {
+        if (!"codex".equals(providerKey) || model == null || model.isBlank() || apiKeys == null) {
+            return current(providerKey);
+        }
+        var key = apiKeys.poolCredential(providerKey, model);
+        if (key.isPresent()) return new Choice(key.get().credential());
+        ProviderService provider = modelProviders == null ? null : modelProviders.getIfAvailable();
+        if (allowsCliLogin(providerKey) && provider != null && provider.localLogins().stream()
+                .anyMatch(login -> providerKey.equals(login.cli()) && login.loggedIn())) return new Choice(null);
+        throw new NoCompanyKeyException(providerKey);
+    }
+
+    public Optional<Choice> failover(String providerKey, String model, Choice used, String error) {
+        if (!"codex".equals(providerKey) || model == null || model.isBlank() || apiKeys == null) {
+            return failover(providerKey, used, error);
+        }
+        if (!used.id().startsWith("pool:") || !EndpointFailures.isEndpointFailure(error)) return Optional.empty();
+        apiKeys.markFailed(used.id(), error);
+        return apiKeys.nextPoolCredential(providerKey, used.id(), model).map(p -> new Choice(p.credential()));
     }
 
     /**
@@ -173,6 +223,16 @@ public class CredentialService {
      * there's nothing left to try.
      */
     public Optional<Choice> failover(String providerKey, Choice used, String error) {
+        if (used.id().startsWith("pool:")) {
+            if (apiKeys == null || !EndpointFailures.isEndpointFailure(error)) {
+                return Optional.empty();
+            }
+            apiKeys.markFailed(used.id(), error);
+            Optional<Choice> next = apiKeys.nextPoolCredential(providerKey, used.id())
+                    .map(p -> new Choice(p.credential()));
+            next.ifPresent(c -> log.warn("{}: shared key {} failed, switching to {}", providerKey, used.id(), c.id()));
+            return next;
+        }
         if (!POOLED.contains(providerKey) || !EndpointFailures.isEndpointFailure(error)) {
             return Optional.empty();
         }
@@ -195,10 +255,22 @@ public class CredentialService {
 
     /** Whether this company has a key of its own for this CLI (an enabled pool entry); never throws. */
     public boolean hasOwnKey(String providerKey) {
-        return POOLED.contains(providerKey) && store.list(providerKey).stream().anyMatch(ProviderCredential::enabled);
+        return (apiKeys != null && apiKeys.hasPoolCredential(providerKey))
+                || (POOLED.contains(providerKey) && store.list(providerKey).stream().anyMatch(ProviderCredential::enabled));
+    }
+
+    /** Whether a completed key check found a usable credential for a background model check. */
+    public boolean hasHealthyKey(String providerKey) {
+        return (apiKeys != null && apiKeys.hasHealthyPoolCredential(providerKey))
+                || (POOLED.contains(providerKey) && store.list(providerKey).stream()
+                .anyMatch(c -> c.enabled() && ProviderCredential.OK.equals(c.status())));
     }
 
     boolean allowsCliLogin(String providerKey) {
+        // A CLI login on this machine is the operator's account: only a company running as the operator may use it.
+        if (!com.superagent.runtime.cli.CliHomes.runsAsOperator()) {
+            return false;
+        }
         return switch (providerKey) {
             case "codex" -> codexCliLogin;
             case "claude" -> claudeCliLogin;
@@ -238,7 +310,7 @@ public class CredentialService {
     /** The company has no key of its own for this CLI. */
     public static class NoCompanyKeyException extends ForbiddenException {
         NoCompanyKeyException(String providerKey) {
-            super("本公司还没有配置 " + providerKey + " 的 API Key：请管理员在「模型」里为它添加 Key");
+            super("本公司还没有可用的 " + providerKey + " Key：请管理员在 API Keys 里添加共享 Key");
         }
     }
 
@@ -248,8 +320,11 @@ public class CredentialService {
     }
 
     private RunCredential toRun(ProviderCredential c) {
-        return new RunCredential(c.id(), c.baseUrl() != null ? c.baseUrl() : defaultBaseUrl(c.providerKey()),
-                cipher.decrypt(c.keyCipher()), c.bearer());
+        String base = c.baseUrl() != null ? c.baseUrl() : defaultBaseUrl(c.providerKey());
+        if ("deepseek".equals(c.providerKey()) && base != null) {
+            base = ApiAccess.normalizeDeepseekAnthropicBase(base);
+        }
+        return new RunCredential(c.id(), base, cipher.decrypt(c.keyCipher()), c.bearer());
     }
 
     // --- checking ---
@@ -271,10 +346,14 @@ public class CredentialService {
     }
 
     private static final java.time.Duration HEALTHY_RECHECK = java.time.Duration.ofHours(1);
+    /** A key only a CLI run can check (CodeBuddy, MiniMax: some 20K tokens a time) is trusted for a day. */
+    private static final java.time.Duration CLI_HEALTHY_RECHECK = java.time.Duration.ofHours(24);
 
     private boolean dueForCheck(ProviderCredential c) {
+        java.time.Duration healthy = ProviderInferenceProbe.checksThroughCli(c.providerKey(), toRun(c))
+                ? CLI_HEALTHY_RECHECK : HEALTHY_RECHECK;
         return !ProviderCredential.OK.equals(c.status()) || c.checkedAt() == null
-                || c.checkedAt().plus(HEALTHY_RECHECK).isBefore(java.time.Instant.now());
+                || c.checkedAt().plus(healthy).isBefore(java.time.Instant.now());
     }
 
     /**
@@ -304,6 +383,9 @@ public class CredentialService {
                     break;
                 } catch (ProviderInferenceProbe.ModelGoneException gone) {
                     failure = gone;      // this model is gone there; the next one may still work
+                } catch (ProviderInferenceProbe.NotCheckableException not) {
+                    // The platform only probes over the API: say why this one can't be, and leave it unknown.
+                    return saveUnlessNewerVerdict(c.id(), startedAt, c.withHealth(ProviderCredential.UNKNOWN, not.getMessage()));
                 } catch (IOException e) {
                     failure = e;         // another kind of problem: report it as it is
                     break;
@@ -381,13 +463,20 @@ public class CredentialService {
     }
 
     private void checkSoon(String id) {
-        checker.execute(TenantContext.wrap(() -> store.find(id).ifPresent(c -> {
-            String before = current(c.providerKey()).id();
-            check(c);
-            if (!current(c.providerKey()).id().equals(before)) {
-                notifySwitch(c.providerKey());
+        checking.add(id); // the page says "checking" until the answer is in, so a reload doesn't look idle
+        checker.execute(TenantContext.wrap(() -> {
+            try {
+                store.find(id).ifPresent(c -> {
+                    String before = current(c.providerKey()).id();
+                    check(c);
+                    if (!current(c.providerKey()).id().equals(before)) {
+                        notifySwitch(c.providerKey());
+                    }
+                });
+            } finally {
+                checking.remove(id);
             }
-        })));
+        }));
     }
 
     public CredentialDto checkNow(String providerKey, String id) {
@@ -445,9 +534,15 @@ public class CredentialService {
     public CredentialDto update(String providerKey, String id, CredentialRequests.Save req) {
         ProviderCredential c = require(providerKey, id);
         String key = req.apiKey() == null ? "" : req.apiKey().strip();
+        String url = req.baseUrl() == null ? c.baseUrl() : baseUrl(providerKey, req.baseUrl());
+        // The key goes wherever the address points (each check sends it): a new address needs the key typed again,
+        // or anyone who can edit the entry could point it at their own server and collect the stored key.
+        if (key.isEmpty() && !java.util.Objects.equals(url, c.baseUrl())) {
+            throw new IllegalArgumentException("修改地址时需要重新填写 Key");
+        }
         ProviderCredential updated = new ProviderCredential(c.id(), providerKey,
                 req.label() == null ? c.label() : label(req.label(), c.priority()),
-                req.baseUrl() == null ? c.baseUrl() : baseUrl(providerKey, req.baseUrl()),
+                url,
                 key.isEmpty() ? c.keyCipher() : cipher.encrypt(key),
                 req.bearer() == null ? c.bearer() : bearer(providerKey, req.bearer()), c.priority(),
                 req.enabled() == null ? c.enabled() : req.enabled(),
@@ -504,7 +599,7 @@ public class CredentialService {
         }
         return new CredentialDto(c.id(), c.label(), c.baseUrl(), hint, c.bearer(), c.priority(), c.enabled(),
                 c.status(), c.lastError(), c.checkedAt(), c.id().equals(currentId), false, c.source(),
-                defaultBaseUrl(c.providerKey()));
+                defaultBaseUrl(c.providerKey()), checking.contains(c.id()));
     }
 
     /** Enough to recognise a key, never enough to use it. */
@@ -520,18 +615,24 @@ public class CredentialService {
         return l.isEmpty() ? "Key " + n : (l.length() <= 100 ? l : l.substring(0, 100));
     }
 
-    /** A plain http(s) URL or nothing (the vendor's default). */
     /**
-     * Qoder's address is only ever an enterprise Dedicated instance. The CLI ignores any other host without a word
-     * and asks the public gateway, which then rejects the token, so a wrong address is refused here, where it's typed.
+     * A plain http(s) URL or nothing (the vendor's default). DeepSeek: strip OpenAI chat/v1 suffixes and keep the
+     * Anthropic-compatible base the harness uses, so {@code /models} is not built on {@code …/chat/completions}.
+     * Qoder's address is only ever an enterprise Dedicated instance — a wrong host is refused here, where it's typed.
      */
     static String baseUrl(String providerKey, String url) {
         String u = baseUrl(url);
+        if (u == null) {
+            return null;
+        }
         String suffix = com.superagent.runtime.cli.QoderCliAgentRunner.VPC_DOMAIN;
-        if (u != null && "qoder".equals(providerKey)
+        if ("qoder".equals(providerKey)
                 && !URI.create(u).getHost().toLowerCase(java.util.Locale.ROOT).endsWith(suffix)) {
             throw new IllegalArgumentException("Qoder 的访问地址只用于企业专属版，填组织控制台的地址，形如 https://<实例名>"
                     + suffix + "；个人版和企业标准版留空：" + u);
+        }
+        if ("deepseek".equals(providerKey)) {
+            return ApiAccess.normalizeDeepseekAnthropicBase(u);
         }
         return u;
     }
