@@ -51,6 +51,7 @@ public record Task(
         String mergeNote) {
 
     public Task {
+        model = model == null || model.isBlank() ? null : model; // "" (a form left empty, an old row) is no model
         assigneeType = assigneeType == null ? AssigneeType.AGENT : assigneeType;
         mergeState = mergeState == null ? MergeState.NONE : mergeState;
     }

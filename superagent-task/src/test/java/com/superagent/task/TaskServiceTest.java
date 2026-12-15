@@ -2225,4 +2225,53 @@ class TaskServiceTest {
         assertThat(unnamed.model()).isNull();
     }
 
+    /**
+     * Every turn checks its model against the company's task models. On an employee's computer a task with no model
+     * (an empty one included) runs the CLI's default there, though the company lists none; elsewhere it still may not.
+     */
+    @Test
+    void aTurnOnTheirComputerWithNoModelRunsTheCliDefaultThoughTheCompanyListsNone() {
+        assertThat(new Task("t", "t", "b", TaskSource.TASK_FORM, null, null, null, TaskStatus.PENDING, 0, null, " ",
+                AgentType.QODER, null, "tester", null, Instant.now(), null, null, Instant.now()).model()).as("blank is no model").isNull();
+        for (boolean theirs : new boolean[] {true, false}) {
+            InMemoryTaskStore tasks = new InMemoryTaskStore();
+            List<String> models = Collections.synchronizedList(new ArrayList<>());
+            AgentRunner qoder = new AgentRunner() {
+                @Override public AgentType type() { return AgentType.QODER; }
+                @Override public boolean runsOnOwnSignIn() { return true; }
+                @Override public void run(AgentRunRequest req, AgentEventSink sink, Cancellation c) {
+                    models.add(String.valueOf(req.model()));
+                    sink.emit(new AgentEvent(req.sessionId(), null, 0, AgentEventType.RESULT, "done", Instant.now()));
+                }
+            };
+            TaskService service = new TaskService(tasks, new InMemoryTaskPhaseStore(), new InMemoryTaskRunStateStore(),
+                    new InMemoryRunStore(), List.of(qoder), IMAGES,
+                    System.getProperty("java.io.tmpdir") + "/sa-test-" + UUID.randomUUID(), "", "", false, 50, "tester",
+                    null, null, null, null, null);
+            service.setModelSelection(new com.superagent.core.task.TaskModelSelector() {
+                @Override public boolean enabled() { return true; }
+                @Override public List<ModelOption> taskModels() { return List.of(); }
+                @Override public Optional<com.superagent.core.task.TaskModelChoice> choose(Task t) { return Optional.empty(); }
+                @Override public Optional<com.superagent.core.task.TaskModelChoice> escalate(Task t, String failure) { return Optional.empty(); }
+            }, null);
+            com.superagent.worker.hub.PersonalRuns own = org.mockito.Mockito.mock(com.superagent.worker.hub.PersonalRuns.class);
+            org.mockito.Mockito.when(own.ownerOf(org.mockito.ArgumentMatchers.any()))
+                    .thenReturn(theirs ? Optional.of("tester") : Optional.empty());
+            org.mockito.Mockito.when(own.onTheirAccount(org.mockito.ArgumentMatchers.any())).thenAnswer(i -> i.getArgument(0));
+            service.setPersonalRuns(own);
+            service.useScheduler(() -> { });
+
+            String id = service.create(briefFor("修个 bug", "qoder", null)).id();
+            service.awaitingAdmission().forEach(service::admit);
+            if (theirs) {
+                awaitStatus(tasks, id, "DONE");
+                assertThat(models).as("the CLI's own default there").containsExactly("null");
+            } else {
+                org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(10)).until(() ->
+                        tasks.findTask(id).map(t -> t.status() != TaskStatus.PENDING && t.status() != TaskStatus.RUNNING).orElse(false));
+                assertThat(models).as("the cloud still needs a task model").isEmpty();
+            }
+        }
+    }
+
 }
