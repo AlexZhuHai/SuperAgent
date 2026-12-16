@@ -974,7 +974,7 @@ class TaskServiceTest {
         failing.recover(failingTask);
         await().atMost(Duration.ofSeconds(5)).until(() -> errors.size() == 2);
         assertThat(errors.get(1).retrying()).isFalse();
-        assertThat(errors.get(1).error()).contains("已重试 1 次", "连续两次同样的错误");
+        assertThat(errors.get(1).error()).contains("已重试 1 次", "连续两次同样的错误", "自己的默认模型").doesNotContain("模型 null");
         failing.recover(failingTask);
         assertThat(errors).hasSize(2);
 

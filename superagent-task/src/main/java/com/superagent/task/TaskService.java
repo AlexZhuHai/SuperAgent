@@ -1786,6 +1786,14 @@ public class TaskService implements TaskRecovery, com.superagent.core.process.Ru
         return model.equals(option.model()) && cli.equalsIgnoreCase(option.cli());
     }
 
+    /** The model a task runs on, for a person: none named runs on its CLI's own default (an employee's computer). */
+    static String modelLabel(Task task) {
+        if (task.model() != null) {
+            return task.model();
+        }
+        return task.agentType() == null ? "CLI 自己的默认模型" : task.agentType().cliName() + " 自己的默认模型";
+    }
+
     private com.superagent.core.task.TaskModelChoice ownComputerChoice(Task task, boolean named, Instant at) {
         String cli = task.agentType().cliName();
         return new com.superagent.core.task.TaskModelChoice(task.id(), 1, com.superagent.core.task.TaskModelChoice.BY_USER,
@@ -4237,7 +4245,7 @@ public class TaskService implements TaskRecovery, com.superagent.core.process.Ru
         }
         boolean retrying = status == TaskStatus.ERROR && attempts < MAX_ATTEMPTS && !sameAgain;
         String told = status == TaskStatus.ERROR && !retrying
-                ? "模型 " + next.model() + "，已重试 " + (attempts - 1) + " 次" + (sameAgain ? "（连续两次同样的错误，不再重试）" : "")
+                ? "模型 " + modelLabel(next) + "，已重试 " + (attempts - 1) + " 次" + (sameAgain ? "（连续两次同样的错误，不再重试）" : "")
                         + "；最后错误：" + (error == null ? "未知" : error)
                 : next.error();
         publish(next, null, repeated, retrying, told);
