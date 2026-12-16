@@ -109,7 +109,11 @@ final class Git {
             "-c", "protocol.ext.allow=never",                             // ext:: runs an arbitrary command
             "-c", "uploadpack.packObjectsHook=",
             "-c", "sequence.editor=true",
-            "-c", "core.editor=true");
+            "-c", "core.editor=true",
+            // Windows: the task's working copy sits ~130 characters deep, a repository's own long paths go past
+            // MAX_PATH (260) and its checkout fails ("Filename too long"). Git for Windows leaves this off by default;
+            // git elsewhere ignores it.
+            "-c", "core.longpaths=true");
 
     /** Whether {@code dir} is on a Worker (its text names one): then git, its shell and its search path are that machine's. */
     static boolean remote(Path dir) {

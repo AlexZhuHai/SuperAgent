@@ -48,6 +48,8 @@ public class CodingState extends HarnessState {
     public String baseSha;
     public String branch;        // agent/<task>
     public boolean pushed;       // a remote one's branch is on the remote: another machine can carry on from it
+    /** The clone of a remote one that finished (its directory): a {@code .git} anywhere else is a failed one's. */
+    public String cloned;
     public String delivery;      // merge | pr
     /** The repository asks a person to merge: delivery stops until the platform says it may go on. */
     public boolean humanMerge;

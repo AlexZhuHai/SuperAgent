@@ -38,7 +38,8 @@ class GitHardeningTest {
         assertThat(commit.ok()).as(commit.output()).isTrue();
         assertThat(marker).doesNotExist();
         assertThat(Git.HARDENING).contains("core.hooksPath=" + (System.getProperty("os.name").toLowerCase().contains("win")
-                ? "NUL" : "/dev/null"), "protocol.ext.allow=never", "credential.helper=");
+                ? "NUL" : "/dev/null"), "protocol.ext.allow=never", "credential.helper=",
+                "core.longpaths=true"); // a Windows checkout's long paths: not left to the machine's git
         assertThat(Git.isWorktree(dir)).isFalse();
 
         // An external diff program the agent set: not run, and the diff still comes out.
