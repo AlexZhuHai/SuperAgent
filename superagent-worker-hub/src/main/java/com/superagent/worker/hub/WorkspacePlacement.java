@@ -425,6 +425,11 @@ public class WorkspacePlacement implements com.superagent.core.worker.CliMachine
         return cloud.isPresent() ? cloud.map(root -> new Scratchspace(root, null, List.of())) : own;
     }
 
+    @Override
+    public Optional<Scratchspace> ownScratchFor(String user) {
+        return user == null ? Optional.empty() : ownScratch(user);
+    }
+
     /** A scratch directory on {@code user}'s own computer that can take work now, and the CLIs it has. */
     private Optional<Scratchspace> ownScratch(String user) {
         List<Worker> free = theirs(user, null).stream().filter(w -> !busyWithItsOwner(w)).toList();

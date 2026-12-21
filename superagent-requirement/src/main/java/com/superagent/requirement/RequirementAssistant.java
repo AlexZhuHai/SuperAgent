@@ -51,7 +51,7 @@ public class RequirementAssistant {
     }
 
     public Refinement refine(Requirement r, List<String> vocabulary) {
-        String answer = call.ask(cheapest(), """
+        String answer = ask(r, cheapest(), """
                 你在整理项目里的一条需求，让人一眼看懂「做什么、怎样算做完」。
 
                 标题：%s
@@ -67,7 +67,7 @@ public class RequirementAssistant {
                 只输出一个 JSON：{"description": "..." 或 null, "priority": "...", "tags": ["..."]}
                 """.formatted(r.title(), blank(r.description()) ? "（无）" : r.description(),
                 vocabulary.isEmpty() ? "（还没有）" : String.join("、", vocabulary)),
-                REFINE_SECONDS, paying(r));
+                REFINE_SECONDS);
         JsonNode node = parse(answer);
         String description = node.path("description").isTextual() ? node.path("description").asText().strip() : null;
         RequirementPriority priority = switch (node.path("priority").asText("normal").toLowerCase(Locale.ROOT)) {
@@ -82,7 +82,7 @@ public class RequirementAssistant {
 
     /** {@code outputs}: each task's title and what it ended with. */
     public Verdict check(Requirement r, List<String> outputs) {
-        String answer = call.ask(chatModel(), """
+        String answer = ask(r, chatModel(), """
                 你是项目的主 Agent，要判断一条需求是不是真的做完了。只看说明里要求的东西，不要加新要求。
 
                 需求：%s
@@ -95,7 +95,7 @@ public class RequirementAssistant {
                 逐条对照说明（尤其是「做完的标准」），结果里能找到依据的才算做到。
                 只输出一个 JSON：{"done": true 或 false, "summary": "做到的：……；还差的：……（做完了就只写做到了什么）"}
                 """.formatted(r.title(), blank(r.description()) ? "（无，按标题判断）" : r.description(),
-                String.join("\n\n", outputs)), CHECK_SECONDS, paying(r));
+                String.join("\n\n", outputs)), CHECK_SECONDS);
         JsonNode node = parse(answer);
         return new Verdict(node.path("done").asBoolean(false), node.path("summary").asText("").strip());
     }
@@ -116,6 +116,17 @@ public class RequirementAssistant {
         } catch (java.io.IOException e) {
             throw new IllegalStateException("模型没有按格式回答", e);
         }
+    }
+
+    /**
+     * On the company's model; a company with none (its work runs on its employees' computers) asks on the computer of
+     * the person who wrote the requirement, else of its owner, on a CLI's own sign-in there.
+     */
+    private String ask(Requirement r, String model, String prompt, long seconds) {
+        if (router != null && router.chatModels().isEmpty()) {
+            return call.askOnTheirComputer(java.util.Arrays.asList(r.createdBy(), r.owner()), prompt, seconds, paying(r));
+        }
+        return call.ask(model, prompt, seconds, paying(r));
     }
 
     private UsageContext paying(Requirement r) {

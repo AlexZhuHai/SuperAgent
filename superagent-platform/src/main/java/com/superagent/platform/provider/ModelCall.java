@@ -145,10 +145,33 @@ public class ModelCall {
         } catch (IOException e) {
             throw new IllegalStateException(e);
         }
+        return runIn(scratch, type, model, prompt, timeoutSeconds, paying);
+    }
+
+    /**
+     * The answer from a CLI on the own computer of the first of {@code users} with one online, on that CLI's own
+     * sign-in and default model: for a company with no model of its own, whose work runs on its employees' computers.
+     */
+    public String askOnTheirComputer(List<String> users, String prompt, long timeoutSeconds,
+                                     com.superagent.core.usage.UsageContext paying) {
+        com.superagent.runtime.workspace.Scratch scratch;
+        try {
+            scratch = com.superagent.runtime.workspace.Scratch.openOnTheirComputer(machines, users, "ask-",
+                    cli -> AgentRunner.onOwnSignIn(runners, cli));
+        } catch (IOException e) {
+            throw new IllegalStateException(e.getMessage(), e);
+        }
+        return runIn(scratch, AgentType.fromString(scratch.cli()), null, prompt, timeoutSeconds, paying);
+    }
+
+    /** One run of the CLI in {@code scratch} (closed after it); on someone's own computer, the CLI found there. */
+    private String runIn(com.superagent.runtime.workspace.Scratch scratch, AgentType type, String model, String prompt,
+                         long timeoutSeconds, com.superagent.core.usage.UsageContext paying) {
         boolean own = scratch.ownComputer();
         if (own) {
             type = AgentType.fromString(scratch.cli());
         }
+        String label = model != null ? model : type.cliName();
         StringBuilder text = new StringBuilder();
         AtomicReference<String> result = new AtomicReference<>();
         AtomicReference<String> error = new AtomicReference<>();
@@ -164,8 +187,14 @@ public class ModelCall {
         var timeout = timer.schedule(cancellation::cancel, timeoutSeconds, TimeUnit.SECONDS);
         com.superagent.core.gateway.ManagedRun managed = null;
         try {
+            String cli = type.cliName(); // on someone's own computer, the CLI found there
             com.superagent.core.chat.RunCredential runCredential = own ? null : credentials.current(cli, model).credential();
             if (managedRuns != null && !own) {
+                String payer = paying == null || paying.user() == null || paying.user().isBlank()
+                        ? ProviderInferenceProbe.SYSTEM_USER : paying.user();
+                String turnId = paying != null && paying.taskId() != null && !paying.taskId().isBlank()
+                        ? paying.taskId()
+                        : "ask-" + UUID.randomUUID();
                 managed = managedRuns.open(cli, turnId, payer, model,
                         com.superagent.core.gateway.RunAttribution.of(paying));
                 runCredential = managed.credential();
@@ -189,11 +218,11 @@ public class ModelCall {
             scratch.close();
         }
         if (cancellation.isCancelled()) {
-            throw new IllegalStateException(model + " didn't answer within " + timeoutSeconds + "s");
+            throw new IllegalStateException(label + " didn't answer within " + timeoutSeconds + "s");
         }
         String out = result.get() != null ? result.get() : text.toString();
         if (out.isBlank()) {
-            throw new IllegalStateException(error.get() != null ? error.get() : model + " gave no answer");
+            throw new IllegalStateException(error.get() != null ? error.get() : label + " gave no answer");
         }
         return out;
     }

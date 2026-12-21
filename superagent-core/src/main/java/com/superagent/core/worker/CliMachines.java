@@ -45,6 +45,11 @@ public interface CliMachines {
         return scratchRoot(cli).map(root -> new Scratchspace(root, null, java.util.List.of()));
     }
 
+    /** A scratch directory on {@code user}'s own computer, when one of theirs can take work now; none otherwise. */
+    default Optional<Scratchspace> ownScratchFor(String user) {
+        return Optional.empty();
+    }
+
     /**
      * Whether a Worker reported {@code program} (ffmpeg, node, npx) among those it found; false for one not connected.
      * This server's own programs are not answered here.

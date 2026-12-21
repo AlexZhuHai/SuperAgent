@@ -536,7 +536,12 @@ rqel.parked.addEventListener("click", () => { rqShowParked = !rqShowParked; rqRe
 rqel.newForm.addEventListener("submit", async e => {
   e.preventDefault();
   const title = rqel.newInput.value.trim();
-  if (!title || !rqContext || !rqVisible(rqContext)) return;
+  if (!title) { // the button is next to the line to write in: say so rather than do nothing
+    showToast(L("rq.newEmpty"), true);
+    rqel.newInput.focus();
+    return;
+  }
+  if (!rqContext || !rqVisible(rqContext)) return;
   const context = rqContext;
   const projectId = context.host === rqel.main ? rqel.newProject.value || null : context.projectId;
   rqel.newInput.disabled = true;
