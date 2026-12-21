@@ -58,6 +58,16 @@
         <exclude>**/*</exclude>
       </excludes>
     </fileSet>
+    <!-- The embedding model that comes with the program (fetched and checked by the release profile). -->
+    <fileSet>
+      <directory>${embedding.model.dir}</directory>
+      <outputDirectory>libs/embedding/multilingual-e5-small</outputDirectory>
+      <includes>
+        <include>model.onnx</include>
+        <include>tokenizer.json</include>
+      </includes>
+      <fileMode>0644</fileMode>
+    </fileSet>
   </fileSets>
 
   <files>

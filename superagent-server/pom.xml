@@ -143,6 +143,12 @@
          → superagent-<version>.tar.gz (Linux / macOS) and superagent-<version>-windows.zip (Windows) -->
     <profile>
       <id>releaseTgz</id>
+      <properties>
+        <!-- multilingual-e5-small (MIT), the 8-bit ONNX build, at a fixed revision. Kept outside target/ so a clean
+             build doesn't download 135 MB again; a mirror can be named with -Dembedding.model.url=… -->
+        <embedding.model.url>https://huggingface.co/intfloat/multilingual-e5-small/resolve/614241f622f53c4eeff9890bdc4f31cfecc418b3/onnx</embedding.model.url>
+        <embedding.model.dir>${user.home}/.m2/superagent-models/multilingual-e5-small-614241f6</embedding.model.dir>
+      </properties>
       <dependencies>
         <!-- The Worker the server starts as its embedded one, packed into libs/. Only to be built first and found by
              the assembly: test scope keeps it out of the server's own executable jar. -->
@@ -156,6 +162,40 @@
       </dependencies>
       <build>
         <plugins>
+          <plugin>
+            <!-- Fetches the embedding model once and checks it against its published checksums on every build. -->
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-antrun-plugin</artifactId>
+            <version>3.1.0</version>
+            <executions>
+              <execution>
+                <id>embedding-model</id>
+                <phase>prepare-package</phase>
+                <goals>
+                  <goal>run</goal>
+                </goals>
+                <configuration>
+                  <target>
+                    <mkdir dir="${embedding.model.dir}"/>
+                    <get src="${embedding.model.url}/model_qint8_avx512_vnni.onnx" dest="${embedding.model.dir}/model.onnx" skipexisting="true"/>
+                    <get src="${embedding.model.url}/tokenizer.json" dest="${embedding.model.dir}/tokenizer.json" skipexisting="true"/>
+                    <checksum file="${embedding.model.dir}/model.onnx" algorithm="SHA-256" property="dd476dd0c2514e9b9be83aeb3853fac0763e0bdf4a71645407587d77c48a2d88" verifyProperty="embedding.model.ok"/>
+                    <checksum file="${embedding.model.dir}/tokenizer.json" algorithm="SHA-256" property="0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39" verifyProperty="embedding.tokenizer.ok"/>
+                    <fail message="The embedding model in ${embedding.model.dir} does not match its checksum: delete that directory and build again.">
+                      <condition>
+                        <not>
+                          <and>
+                            <istrue value="${embedding.model.ok}"/>
+                            <istrue value="${embedding.tokenizer.ok}"/>
+                          </and>
+                        </not>
+                      </condition>
+                    </fail>
+                  </target>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
           <plugin>
             <!-- Declared after spring-boot-maven-plugin, so it packs the already-repackaged executable jar. -->
             <groupId>org.apache.maven.plugins</groupId>

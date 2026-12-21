@@ -302,7 +302,7 @@ public class KnowledgeController {
         return new KnowledgeEmbeddingDto(config.isPresent(), model, embeddings.chosenModel(),
                 embeddings.defaultModel(), embeddings.availableModels(), bases.textIndexed(), cov.total(),
                 cov.embedded(), own.map(KnowledgeEmbeddingEndpoint.Config::url).orElse(null),
-                own.map(KnowledgeEmbeddingEndpoint.Config::model).orElse(null));
+                own.map(KnowledgeEmbeddingEndpoint.Config::model).orElse(null), embeddings.usesBuiltin());
     }
 
     /** Re-indexes every file of the company now: after an index fix, lost chunks or many failures. */

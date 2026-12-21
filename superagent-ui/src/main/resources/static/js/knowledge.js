@@ -689,7 +689,7 @@ function renderEmbedding(e) {
   kbaEl.embModel.replaceChildren(...opts);
   kbaEl.embModel.value = e.chosen || "";
   kbaEl.embStatus.textContent = e.configured
-    ? L(e.endpointUrl ? "kb2.embOwnOn" : "kb2.embOn", { model: e.model })
+    ? L(e.builtin ? "kb2.embBuiltinOn" : e.endpointUrl ? "kb2.embOwnOn" : "kb2.embOn", { model: e.model })
     : L("kb2.embOff");
   // With an own service the pool's model is not what vectors run on.
   kbaEl.embModel.disabled = !!e.endpointUrl;

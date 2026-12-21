@@ -109,7 +109,7 @@ public class BuiltinKnowledgeSearcher {
             return List.of();
         }
         try {
-            KnowledgeEmbeddingService.EmbeddingResult embedded = embeddings.embedAll(List.of(query.query()));
+            KnowledgeEmbeddingService.EmbeddingResult embedded = embeddings.embedQuery(query.query());
             recordQuery(query, config, embedded.tokens());
             if (embedded.vectors().isEmpty()) {
                 return List.of();

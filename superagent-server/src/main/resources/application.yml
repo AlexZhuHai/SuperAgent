@@ -39,6 +39,16 @@ logging:
       max-history: 7
 
 superagent:
+  knowledge:
+    # The small embedding model that comes with the program (libs/embedding): vector search with no key and no other
+    # service. Used only when a company has neither an embedding service of its own nor a key; about 600 MB of memory
+    # once it is first used. Off: such a company searches by text only.
+    builtin-embedding:
+      enabled: ${SUPERAGENT_KNOWLEDGE_BUILTIN_EMBEDDING:true}
+      dir: ${SUPERAGENT_KNOWLEDGE_BUILTIN_EMBEDDING_DIR:./libs/embedding/multilingual-e5-small}
+      threads: ${SUPERAGENT_KNOWLEDGE_BUILTIN_EMBEDDING_THREADS:2}
+      # Where its tokenizer unpacks a native library (15 MB), written once.
+      native-dir: ${SUPERAGENT_KNOWLEDGE_BUILTIN_EMBEDDING_NATIVE_DIR:./data/embedding-native}
   # Cluster (docs/prd/superagent-cluster.html): this node's role and how the deployment's nodes find and trust each
   # other. Fixed at start; --role / SUPERAGENT_ROLE beat the config file. A worker-only node is superagent-worker.jar.
   node:
