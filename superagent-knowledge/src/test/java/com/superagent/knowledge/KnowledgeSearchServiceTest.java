@@ -110,6 +110,18 @@ class KnowledgeSearchServiceTest {
                     .toList();
         }
 
+        @Override
+        public List<KnowledgeChunk> search(String query, String owner, String agentId, String projectId,
+                                           List<String> fileIds, int limit) {
+            return rows.stream()
+                    .filter(c -> c.text().contains(query))
+                    .filter(c -> Objects.equals(c.owner(), owner) || Objects.equals(c.agentId(), agentId)
+                            || projectId != null && projectId.equals(c.projectId()) // as in SQL: NULL matches nothing
+                            || "file".equals(c.sourceType()) && fileIds.contains(c.sourceId()))
+                    .limit(limit)
+                    .toList();
+        }
+
         public void saveVectors(List<ChunkVector> vectors) {
         }
 
@@ -210,6 +222,37 @@ class KnowledgeSearchServiceTest {
         KnowledgeSearchResult otherAgent = service.search(new KnowledgeSearchQuery("x", List.of(), List.of(), "ada",
                 "a2", null, 8));
         assertThat(otherAgent.bases()).containsExactly("builtin", "kb-mcp");
+    }
+
+    @Test
+    void aSearchWithAProjectsAgentFindsTheProjectsFilesAndMemoryForAMemberOnly() {
+        Bases bases = new Bases();
+        bases.save(KnowledgeBase.builtin(NOW));
+        Chunks chunks = new Chunks();
+        chunks.rows.add(fileChunk()); // ada's file, mounted in the project
+        chunks.rows.add(new KnowledgeChunk("c2", KnowledgeBase.BUILTIN_ID, KnowledgeSearchQuery.MEMORY_FACT, "m1", 0,
+                "项目记忆", null, "部署窗口在周五", null, null, "p1", NOW));
+        var projects = mock(com.superagent.core.project.ProjectAccess.class);
+        when(projects.projectOfAgent("lead")).thenReturn(java.util.Optional.of("p1"));
+        when(projects.member("p1", "bob")).thenReturn(true);
+        when(projects.itemsInProject("p1", com.superagent.core.project.ProjectItemKind.FILE, "bob"))
+                .thenReturn(List.of("f1"));
+        when(credentials.canSearch(any(), any())).thenReturn(true);
+        BuiltinKnowledgeSearcher builtin = new BuiltinKnowledgeSearcher(chunks, Embeddings.none());
+        builtin.setFileAccess(new com.superagent.core.file.FileAccess() {
+            @Override public boolean canRead(String fileId, String user) { return true; }
+            @Override public boolean canManage(String fileId, String user) { return false; }
+        });
+        builtin.setProjects(projects);
+        KnowledgeSearchService service = new KnowledgeSearchService(bases, builtin, mcp, credentials,
+                new KnowledgeAdapters(List.of(rag)));
+        service.setProjects(projects);
+
+        assertThat(service.search(new KnowledgeSearchQuery("部署", List.of(), List.of(), "bob", "lead", null, 8)).hits())
+                .extracting(KnowledgeHit::ref).hasSize(2);
+        // Someone outside the project, running the same agent's search, finds neither.
+        assertThat(service.search(new KnowledgeSearchQuery("部署", List.of(), List.of(), "eve", "lead", null, 8)).hits())
+                .isEmpty();
     }
 
     @Test

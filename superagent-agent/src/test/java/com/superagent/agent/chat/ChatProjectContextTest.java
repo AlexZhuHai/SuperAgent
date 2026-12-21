@@ -39,6 +39,7 @@ class ChatProjectContextTest {
         assertThat(ChatService.toolRules(false)).isNull();
         assertThat(com.superagent.runtime.mcp.McpGrants.WORK_TOOLS).contains("mcp__superagent__memory_write",
                 "mcp__superagent__memory_forget", "mcp__superagent__memory_search",
-                "mcp__superagent__project_update", "mcp__superagent__project_memory_write");
+                "mcp__superagent__project_update", "mcp__superagent__project_memory_write",
+                "mcp__superagent__knowledge_search"); // a task's allowlist is these: without it Claude Code refuses the call
     }
 }

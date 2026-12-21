@@ -138,6 +138,40 @@ class KnowledgeEmbeddingServiceTest {
     }
 
     @Test
+    void theCompanysOwnServiceIsUsedInPlaceOfThePool() {
+        KnowledgeEmbeddingEndpoint own = new KnowledgeEmbeddingEndpoint(settings, Embeddings.cipher());
+        service.setEndpoint(own);
+        keyRows = List.of(); // work runs on employees' computers: nothing in the pool
+        assertThat(service.enabled()).isFalse();
+
+        String url = "http://127.0.0.1:" + server.getAddress().getPort() + "/v1/";
+        own.save(url, "bge-m3", null); // a self-hosted model: a loopback address, no key
+        assertThat(service.config()).get().satisfies(c -> assertThat(c.model()).isEqualTo("bge-m3"));
+        assertThat(service.embed("部署步骤")).containsExactly(0.1f, 0.2f);
+        assertThat(authorization.get()).isNull();
+        assertThat(request.get()).contains("\"model\":\"bge-m3\"");
+
+        own.save(url, "bge-m3", "sk-own");
+        service.embed("x");
+        assertThat(authorization.get()).isEqualTo("Bearer sk-own");
+        assertThat(settings.all().get(KnowledgeEmbeddingEndpoint.SETTING)).doesNotContain("sk-own");
+        own.save(url, "bge-m3", " "); // blank keeps the key while the address stays
+        service.embed("x");
+        assertThat(authorization.get()).isEqualTo("Bearer sk-own");
+
+        // A new address never receives the key saved for the old one.
+        own.save("http://localhost:" + server.getAddress().getPort() + "/v1", "bge-m3", null);
+        service.embed("x");
+        assertThat(authorization.get()).isNull();
+
+        assertThatThrownBy(() -> own.save("http://169.254.169.254/v1", "bge-m3", null))
+                .isInstanceOf(EgressDeniedException.class);
+
+        own.save("", "bge-m3", null); // cleared: back to the pool, which has no key
+        assertThat(service.enabled()).isFalse();
+    }
+
+    @Test
     void severalTextsComeBackInOrder() {
         response = "{\"data\":[{\"embedding\":[1,0]},{\"embedding\":[0,1]}]}";
         assertThat(service.embedAll(List.of("一", "二")).vectors()).containsExactly(new float[]{1, 0}, new float[]{0, 1});

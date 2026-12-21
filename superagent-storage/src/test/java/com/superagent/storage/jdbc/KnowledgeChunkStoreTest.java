@@ -45,6 +45,9 @@ class KnowledgeChunkStoreTest {
         assertThat(store.search("预算", "bob", null, null, 10)).isEmpty();
         TenantContext.run(InCompany.OTHER, () -> assertThat(store.search("预算", "ada", null, null, 10)).isEmpty());
         assertThat(store.search("预算", "ada", null, null, 10)).hasSize(1);
+        // A colleague's file in the searcher's project is theirs to find; any other file of that colleague is not.
+        assertThat(store.search("预算", "bob", null, null, List.of("f-1"), 10)).hasSize(1);
+        assertThat(store.search("预算", "bob", null, null, List.of("f-9"), 10)).isEmpty();
     }
 
     @Test

@@ -36,6 +36,9 @@ Object.assign(api, {
   }).then(kbJson),
   kbaDocSyncRun: () => fetch("/api/v1/knowledge/doc-sync/run", { method: "POST" }).then(kbJson),
   kbaEmbedding: () => fetch("/api/v1/knowledge/embedding").then(kbJson),
+  kbaEmbeddingEndpointSave: body => fetch("/api/v1/knowledge/embedding/endpoint", {
+    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  }).then(kbJson),
   kbaEmbeddingSave: body => fetch("/api/v1/knowledge/embedding", {
     method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   }).then(kbJson),
@@ -461,6 +464,10 @@ const kbaEl = {
   covStatus: document.getElementById("kbaCovStatus"),
   textIndex: document.getElementById("kbaTextIndex"),
   embSave: document.getElementById("kbaEmbSave"),
+  embOwnUrl: document.getElementById("kbaEmbOwnUrl"),
+  embOwnModel: document.getElementById("kbaEmbOwnModel"),
+  embOwnKey: document.getElementById("kbaEmbOwnKey"),
+  embOwnSave: document.getElementById("kbaEmbOwnSave"),
   rebuild: document.getElementById("kbaRebuild"),
   visUrl: document.getElementById("kbaVisUrl"),
   visModel: document.getElementById("kbaVisModel"),
@@ -682,8 +689,12 @@ function renderEmbedding(e) {
   kbaEl.embModel.replaceChildren(...opts);
   kbaEl.embModel.value = e.chosen || "";
   kbaEl.embStatus.textContent = e.configured
-    ? L("kb2.embOn", { model: e.model })
+    ? L(e.endpointUrl ? "kb2.embOwnOn" : "kb2.embOn", { model: e.model })
     : L("kb2.embOff");
+  // With an own service the pool's model is not what vectors run on.
+  kbaEl.embModel.disabled = !!e.endpointUrl;
+  kbaEl.embOwnUrl.value = e.endpointUrl || "";
+  kbaEl.embOwnModel.value = e.endpointModel || "";
   kbaEl.textIndex.textContent = e.textIndexed ? L("kb2.embTextIndexed") : L("kb2.embTextLike");
   kbaEl.covStatus.textContent = e.chunks > 0
     ? (e.configured ? L("kb2.embCoverage", { embedded: e.embedded, total: e.chunks })
@@ -720,6 +731,20 @@ kbaEl.rebuild.addEventListener("click", async () => {
     renderEmbedding(await api.kbaEmbedding());
   } catch (e) { showToast(e.message, true); }
   finally { kbaEl.rebuild.disabled = false; }
+});
+
+kbaEl.embOwnSave.addEventListener("click", async () => {
+  kbaEl.embOwnSave.disabled = true;
+  try {
+    renderEmbedding(await api.kbaEmbeddingEndpointSave({
+      url: kbaEl.embOwnUrl.value.trim(),
+      model: kbaEl.embOwnModel.value.trim(),
+      key: kbaEl.embOwnKey.value,
+    }));
+    kbaEl.embOwnKey.value = "";
+    showToast(L("common.saved"));
+  } catch (e) { showToast(e.message, true); }
+  finally { kbaEl.embOwnSave.disabled = false; }
 });
 
 kbaEl.embSave.addEventListener("click", async () => {

@@ -167,8 +167,11 @@ public class McpGrants {
     public static final List<String> WORKTYPE_TOOLS = List.of("mcp__superagent__worktype_list", "mcp__superagent__worktype_get",
             "mcp__superagent__worktype_save");
 
+    /** Searching the knowledge bases (knowledge.KnowledgeMcpTools): every run that does work may look things up. */
+    public static final List<String> KNOWLEDGE_TOOLS = List.of("mcp__superagent__knowledge_search");
+
     public static final List<String> WORK_TOOLS = java.util.stream.Stream.of(FILE_TOOLS, SKILL_TOOLS, DOC_TOOLS, HISTORY_TOOLS,
-                    MEDIA_TOOLS, SETTLE_TOOLS, WORKTYPE_TOOLS)
+                    MEDIA_TOOLS, SETTLE_TOOLS, WORKTYPE_TOOLS, KNOWLEDGE_TOOLS)
             .flatMap(List::stream).toList();
 
     /**

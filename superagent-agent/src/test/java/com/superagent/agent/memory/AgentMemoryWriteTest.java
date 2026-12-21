@@ -167,6 +167,44 @@ class AgentMemoryWriteTest {
     }
 
     @Test
+    void aCompanyWithNoModelDistilsOnTheOwnersComputer(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) {
+        var providers = mock(com.superagent.platform.provider.ProviderService.class);
+        var settings = mock(com.superagent.platform.settings.SettingsService.class);
+        var router = mock(com.superagent.core.provider.ModelRouter.class);
+        org.mockito.Mockito.when(router.cheapest()).thenReturn(Optional.empty());
+        org.mockito.Mockito.when(router.chatModels()).thenReturn(List.of());
+        var machines = mock(com.superagent.core.worker.CliMachines.class);
+        org.mockito.Mockito.when(machines.ownScratchFor("alice")).thenReturn(Optional.of(
+                new com.superagent.core.worker.CliMachines.Scratchspace(dir.toString(), "alice", List.of("codex"))));
+        var captured = new java.util.concurrent.atomic.AtomicReference<com.superagent.core.chat.AgentRunRequest>();
+        com.superagent.core.chat.AgentRunner runner = new com.superagent.core.chat.AgentRunner() {
+            public com.superagent.core.chat.AgentType type() { return com.superagent.core.chat.AgentType.CODEX; }
+            public boolean runsOnOwnSignIn() { return true; }
+            public void run(com.superagent.core.chat.AgentRunRequest request, com.superagent.core.chat.AgentEventSink sink,
+                            com.superagent.core.chat.Cancellation cancellation) {
+                captured.set(request);
+                sink.emit(new com.superagent.core.chat.AgentEvent(request.sessionId(), null, 0,
+                        com.superagent.core.chat.AgentEventType.RESULT,
+                        "{\"ops\":[{\"op\":\"add\",\"category\":\"fact\",\"text\":\"部署在周五\"}]}", Instant.now()));
+            }
+        };
+        var service = new AgentMemoryService(null, null, sessions, store, store, store, providers, settings,
+                List.of(runner), 10, 2, 30, 3, "Asia/Shanghai", 10, 10, mock(AgentLogService.class));
+        service.setModelRouter(router);
+        service.setMachines(machines);
+        try {
+            // Their CLI's own sign-in and its default model: nothing of the company's goes along.
+            assertThat(service.summarize(agent, "distill")).contains("部署在周五");
+            assertThat(captured.get().credential()).isNull();
+            assertThat(captured.get().model()).isNull();
+            assertThat(captured.get().textOnly()).isTrue();
+            org.mockito.Mockito.verify(machines).ownScratchFor("alice"); // the agent's owner pays, nobody else is asked
+        } finally {
+            service.shutdown();
+        }
+    }
+
+    @Test
     void summarizerUsesTextOnlyProfileWithLocalLoginAndKeepsItsResult() {
         var providers = mock(com.superagent.platform.provider.ProviderService.class);
         var settings = mock(com.superagent.platform.settings.SettingsService.class);

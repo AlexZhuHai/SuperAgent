@@ -83,6 +83,7 @@ public class KnowledgeSearchService implements KnowledgeSearch {
             query = new KnowledgeSearchQuery(query.query(), query.bases(), query.types(), query.owner(),
                     query.agentId(), query.projectId(), cappedLimit, query.ownMemory());
         }
+        query = inItsProject(query);
         List<KnowledgeBase> all = bases();
         List<String> narrowed = query.ownMemory() ? List.of() : narrowing(query);
         List<String> wanted;
@@ -202,6 +203,22 @@ public class KnowledgeSearchService implements KnowledgeSearch {
     }
 
     /** The Agent's own narrowing wins; otherwise its project's (or the queried project's); empty = no narrowing. */
+    /**
+     * A search made with an agent is a search in that agent's project, when whoever searches is a member of it: the
+     * project's memory and its files (colleagues' too) are theirs to find. Nothing changes outside a project.
+     */
+    private KnowledgeSearchQuery inItsProject(KnowledgeSearchQuery query) {
+        if (projects == null || query.ownMemory() || query.projectId() != null || query.agentId() == null) {
+            return query;
+        }
+        String project = projects.projectOfAgent(query.agentId()).orElse(null);
+        if (project == null || !projects.member(project, query.owner())) {
+            return query;
+        }
+        return new KnowledgeSearchQuery(query.query(), query.bases(), query.types(), query.owner(), query.agentId(),
+                project, query.limit(), false);
+    }
+
     private List<String> narrowing(KnowledgeSearchQuery query) {
         if (query.agentId() != null) {
             List<String> agent = bases.selection(KnowledgeSelection.AGENT, query.agentId());
