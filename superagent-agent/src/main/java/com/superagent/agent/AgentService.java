@@ -384,13 +384,13 @@ public class AgentService implements com.superagent.core.project.ProjectLeads {
 
     /** Where each reply's time went, for everyone who can read the conversation. */
     public List<com.superagent.api.timing.TurnTimingDto> timings(String id, String user) {
-        List<String> sessions = chatService.agentHistory(requireViewer(id, user).id()).stream().map(ChatSegmentDto::sessionId).toList();
+        List<String> sessions = chatService.agentHistorySessions(requireViewer(id, user).id());
         return chatService.timings(sessions).stream().map(com.superagent.api.timing.TurnTimingDto::of).toList();
     }
 
     /** Where the CLI compacted the conversation's context: {messageId, trigger, pre, post}, oldest first. */
     public List<java.util.Map<String, Object>> compactions(String id, String user) {
-        List<String> sessions = chatService.agentHistory(requireViewer(id, user).id()).stream().map(ChatSegmentDto::sessionId).toList();
+        List<String> sessions = chatService.agentHistorySessions(requireViewer(id, user).id());
         return chatService.compactions(sessions).stream().map(e -> {
             java.util.Map<String, Object> m = new java.util.LinkedHashMap<>();
             m.put("messageId", e.messageId());

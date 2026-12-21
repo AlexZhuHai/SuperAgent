@@ -639,13 +639,42 @@ public class ChatService implements org.springframework.context.SmartLifecycle {
         return out;
     }
 
-    /** Every session the agent has had, oldest first, each with its messages — the agent's whole conversation. */
+    /**
+     * The agent's whole conversation, in the order it was said. A shared agent's members each go on in their own
+     * session, so sessions overlap in time: their messages are merged by time, and a new segment starts wherever
+     * the next message comes from another session (the same session can have several segments).
+     */
     public List<ChatSegmentDto> agentHistory(String agentId) {
+        List<ChatSession> sessions = historySessions(agentId);
+        List<ChatMessage> said = new ArrayList<>();
+        sessions.forEach(s -> said.addAll(store.listMessages(s.id())));
+        // Stable: equal times keep session order, then each session's own order.
+        said.sort(Comparator.comparing(ChatMessage::createdAt));
+        java.util.Map<String, Instant> started = new java.util.HashMap<>();
+        sessions.forEach(s -> started.put(s.id(), s.createdAt()));
+        List<ChatSegmentDto> segments = new ArrayList<>();
+        String current = null;
+        List<MessageDto> run = null;
+        for (ChatMessage m : said) {
+            if (!m.sessionId().equals(current)) {
+                current = m.sessionId();
+                run = new ArrayList<>();
+                segments.add(new ChatSegmentDto(current, started.get(current), run));
+            }
+            run.add(toMessageDto(current, m));
+        }
+        return segments;
+    }
+
+    /** The sessions {@link #agentHistory} reads, oldest first. */
+    public List<String> agentHistorySessions(String agentId) {
+        return historySessions(agentId).stream().map(ChatSession::id).toList();
+    }
+
+    private List<ChatSession> historySessions(String agentId) {
         return store.listSessionsByAgent(agentId).stream()
                 .filter(s -> s.status() != SessionStatus.DELETED)
                 .sorted(Comparator.comparing(ChatSession::createdAt))
-                .map(s -> new ChatSegmentDto(s.id(), s.createdAt(),
-                        store.listMessages(s.id()).stream().map(m -> toMessageDto(s.id(), m)).toList()))
                 .toList();
     }
 
