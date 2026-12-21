@@ -172,6 +172,40 @@ class KnowledgeEmbeddingServiceTest {
     }
 
     @Test
+    void manyPassagesGoOutAFewPerRequestAndComeBackInOrder() {
+        List<Integer> sizes = new java.util.concurrent.CopyOnWriteArrayList<>();
+        java.util.concurrent.atomic.AtomicInteger next = new java.util.concurrent.atomic.AtomicInteger();
+        server.createContext("/slow/embeddings", exchange -> {
+            int inputs = new com.fasterxml.jackson.databind.ObjectMapper()
+                    .readTree(exchange.getRequestBody().readAllBytes()).path("input").size();
+            sizes.add(inputs);
+            StringBuilder data = new StringBuilder();
+            for (int i = 0; i < inputs; i++) {
+                data.append(i == 0 ? "" : ",").append("{\"embedding\":[").append(next.getAndIncrement()).append("]}");
+            }
+            byte[] body = ("{\"data\":[" + data + "],\"usage\":{\"prompt_tokens\":" + inputs + "}}")
+                    .getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        KnowledgeEmbeddingEndpoint own = new KnowledgeEmbeddingEndpoint(settings, Embeddings.cipher());
+        service.setEndpoint(own);
+        own.save("http://127.0.0.1:" + server.getAddress().getPort() + "/slow", "bge-m3", null);
+
+        int passages = 2 * KnowledgeEmbeddingService.PER_REQUEST + 4; // a backfill batch is several requests
+        KnowledgeEmbeddingService.EmbeddingResult result = service.embedAll(
+                java.util.stream.IntStream.range(0, passages).mapToObj(i -> "passage " + i).toList());
+
+        assertThat(sizes).containsExactly(KnowledgeEmbeddingService.PER_REQUEST, KnowledgeEmbeddingService.PER_REQUEST, 4);
+        assertThat(result.vectors()).hasSize(passages);
+        for (int i = 0; i < passages; i++) {
+            assertThat(result.vectors().get(i)).containsExactly((float) i);
+        }
+        assertThat(result.tokens()).isEqualTo(passages);
+    }
+
+    @Test
     void theModelThatComesWithTheProgramServesOnlyWhenNothingElseCan() {
         java.util.List<String> asked = new java.util.ArrayList<>();
         KnowledgeBuiltinEmbedding builtin = new KnowledgeBuiltinEmbedding(true, "unused", 1) {

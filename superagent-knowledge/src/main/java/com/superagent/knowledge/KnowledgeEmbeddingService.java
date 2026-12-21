@@ -36,7 +36,11 @@ public class KnowledgeEmbeddingService {
     static final String DEFAULT_TIER = "standard";
 
     private static final ObjectMapper JSON = new ObjectMapper();
-    private static final Duration TIMEOUT = Duration.ofSeconds(30);
+    /** For one request of up to {@link #PER_REQUEST} passages; a self-hosted model on a few CPU cores needs most of it. */
+    private static final Duration TIMEOUT = Duration.ofSeconds(60);
+    private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(10);
+    /** Passages in one request to the endpoint. */
+    static final int PER_REQUEST = 8;
 
     /** The model vectors run on. */
     public record Config(String model) {
@@ -167,7 +171,10 @@ public class KnowledgeEmbeddingService {
         return usesBuiltin() ? new EmbeddingResult(builtin.embed(List.of(text), true), 0) : embedAll(List.of(text));
     }
 
-    /** Embeddings for several texts, in the same order; one request when the endpoint allows it. */
+    /**
+     * Embeddings for several texts, in the same order. They go out a few at a time: a model the company runs itself on
+     * CPUs takes seconds per passage, and one request with a whole backfill batch would outlast the timeout.
+     */
     public EmbeddingResult embedAll(List<String> texts) {
         if (usesBuiltin()) {
             return new EmbeddingResult(texts.isEmpty() ? List.of() : builtin.embed(texts, false), 0);
@@ -186,15 +193,27 @@ public class KnowledgeEmbeddingService {
             throw new IllegalStateException("没有可用的 API Key");
         }
         String key = own.isPresent() ? endpoint.key() : credential.credential().apiKey();
+        // The pool owns the trust decision for its endpoint (an internal gateway is allowed, link-local / metadata is not).
+        URI target = own.isPresent() ? endpoint.embeddingsUri(own.get())
+                : keys.checkEndpoint(stripSlash(credential.credential().baseUrl()) + "/embeddings");
+        List<float[]> vectors = new ArrayList<>(texts.size());
+        long tokens = 0;
+        for (int from = 0; from < texts.size(); from += PER_REQUEST) {
+            EmbeddingResult part = request(target, key, model,
+                    texts.subList(from, Math.min(texts.size(), from + PER_REQUEST)));
+            vectors.addAll(part.vectors());
+            tokens += part.tokens();
+        }
+        return new EmbeddingResult(vectors, tokens);
+    }
+
+    /** One call to the embeddings endpoint. */
+    private EmbeddingResult request(URI target, String key, String model, List<String> texts) {
         StringBuilder body = new StringBuilder("{\"model\":").append(quote(model)).append(",\"input\":[");
         for (int i = 0; i < texts.size(); i++) {
             body.append(i == 0 ? "" : ",").append(quote(texts.get(i)));
         }
         body.append("]}");
-
-        // The pool owns the trust decision for its endpoint (an internal gateway is allowed, link-local / metadata is not).
-        URI target = own.isPresent() ? endpoint.embeddingsUri(own.get())
-                : keys.checkEndpoint(stripSlash(credential.credential().baseUrl()) + "/embeddings");
         HttpRequest.Builder request = HttpRequest.newBuilder(target)
                 .timeout(TIMEOUT)
                 .header("Content-Type", "application/json")
@@ -204,7 +223,7 @@ public class KnowledgeEmbeddingService {
         }
         HttpResponse<String> response;
         try {
-            HttpClient http = HttpClient.newBuilder().connectTimeout(TIMEOUT)
+            HttpClient http = HttpClient.newBuilder().connectTimeout(CONNECT_TIMEOUT)
                     .followRedirects(HttpClient.Redirect.NEVER).build();
             response = http.send(request.build(), HttpResponse.BodyHandlers.ofString());
         } catch (Exception e) {
@@ -214,15 +233,19 @@ public class KnowledgeEmbeddingService {
             // The status only: the body may echo back what was sent, and errors travel as far as the page.
             throw new IllegalStateException("embedding 接口返回 " + response.statusCode());
         }
+        return parse(response.body(), texts.size());
+    }
+
+    private static EmbeddingResult parse(String body, int expected) {
         try {
-            JsonNode root = JSON.readTree(response.body());
+            JsonNode root = JSON.readTree(body);
             JsonNode data = root.path("data");
-            if (!data.isArray() || data.size() != texts.size()) {
+            if (!data.isArray() || data.size() != expected) {
                 throw new IllegalStateException("embedding 返回的条数与请求不一致");
             }
             long tokens = root.path("usage").path("prompt_tokens").asLong(
                     root.path("usage").path("total_tokens").asLong(0));
-            List<float[]> out = new ArrayList<>(texts.size());
+            List<float[]> out = new ArrayList<>(expected);
             for (JsonNode item : data) {
                 JsonNode vector = item.path("embedding");
                 float[] values = new float[vector.size()];
