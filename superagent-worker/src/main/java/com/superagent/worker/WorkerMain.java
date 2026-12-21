@@ -87,13 +87,23 @@ public final class WorkerMain {
         LocalWorkspaceFiles workspaceFiles = new LocalWorkspaceFiles();
         FilesMcp filesMcp = new FilesMcp(http, workspaceFiles);
         java.nio.file.Path workspaces = o.dataDir().resolve("workspaces");
-        List<java.nio.file.Path> allowed = new java.util.ArrayList<>(List.of(workspaces.toAbsolutePath().normalize()));
-        allowed.addAll(PersonalMachine.allowedDirs(o.allowedDirs()));
+        java.nio.file.Path dirsFile = PersonalMachine.allowedDirsFile(o.dataDir());
+        java.util.function.Supplier<List<java.nio.file.Path>> allowedNow = () -> {
+            List<java.nio.file.Path> all = new java.util.ArrayList<>(List.of(workspaces.toAbsolutePath().normalize()));
+            all.addAll(PersonalMachine.allowedDirs(o.allowedDirs()));
+            PersonalMachine.allowedDirsIn(dirsFile).stream().filter(d -> !all.contains(d)).forEach(all::add);
+            return List.copyOf(all);
+        };
+        if (personal) {
+            PersonalMachine.offerAllowedDirsFile(dirsFile);
+        }
+        List<java.nio.file.Path> allowed = allowedNow.get();
         java.time.Duration idleAfter = PersonalMachine.idleAfter(System.getenv("SUPERAGENT_IDLE_MINUTES"));
         java.util.Map<String, Object> info = new java.util.LinkedHashMap<>(MachineReport.of(o, cliPaths));
         if (personal) {
             PersonalMachine.announce(allowed);
             info.put("allowedDirs", allowed.stream().map(Object::toString).toList());
+            info.put("allowedDirsFile", dirsFile.toAbsolutePath().toString());
             info.put("idleKnown", PersonalMachine.idle(idleAfter) != null);
         }
         // Replaces itself with the program the control plane carries, if it runs from one; never the control plane's own
@@ -116,6 +126,8 @@ public final class WorkerMain {
                 () -> all.get() == null ? List.of() : all.get().routers());
         com.superagent.worker.gateway.ModelGateway gateway = personal ? null : com.superagent.worker.gateway.ModelGateway.start(keys);
         egress(personal, o.server(), filesMcp, gateway);
+        // An employee's own computer has the one session; its allowed directories are re-read while it runs.
+        java.util.concurrent.atomic.AtomicReference<WorkerSession> made = new java.util.concurrent.atomic.AtomicReference<>();
         RouterConnections routers = new RouterConnections(credential, (to, toHttp, current) ->
                 new WorkerClient(to, credential, o.name(), o.labels(), info, () -> {
                     WorkerSession session = new WorkerSession(new LocalProcessLauncher(cliPaths), workspaceFiles);
@@ -130,6 +142,7 @@ public final class WorkerMain {
                     if (personal) {
                         session.confineTo(allowed);
                         session.idleWith(() -> PersonalMachine.idle(idleAfter));
+                        made.set(session);
                     }
                     current.set(session);
                     return session;
@@ -144,6 +157,9 @@ public final class WorkerMain {
         }
         SelfUpdate update = new SelfUpdate(program, o.dataDir(), args, http, routers::running, routers::close);
         client.onUpdate(update::offer);
+        if (personal) {
+            watchAllowedDirs(allowedNow, allowed, info, made, client);
+        }
         sweepScratch(new ScratchSweeper(workspaces, o.workspaceKeep(), routers::inUse));
         CountDownLatch stop = new CountDownLatch(1);
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
@@ -236,6 +252,35 @@ public final class WorkerMain {
 
     static Options options(String[] args) throws Exception {
         return options(args, System.getenv("SUPERAGENT_CONTROL_URL"));
+    }
+
+    /**
+     * Its owner adds a directory by editing the allowed-directories file on the computer: checked every few seconds, a
+     * change applies to the next runs and is registered again, so the control plane offers it too. Runs go on.
+     */
+    private static void watchAllowedDirs(java.util.function.Supplier<List<java.nio.file.Path>> now,
+                                         List<java.nio.file.Path> initial, java.util.Map<String, Object> info,
+                                         java.util.concurrent.atomic.AtomicReference<WorkerSession> session,
+                                         WorkerClient client) {
+        java.util.concurrent.atomic.AtomicReference<List<java.nio.file.Path>> last = new java.util.concurrent.atomic.AtomicReference<>(initial);
+        java.util.concurrent.ScheduledExecutorService watch = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "allowed-dirs");
+            t.setDaemon(true);
+            return t;
+        });
+        watch.scheduleWithFixedDelay(() -> {
+            List<java.nio.file.Path> dirs = now.get();
+            if (dirs.equals(last.getAndSet(dirs))) {
+                return;
+            }
+            PersonalMachine.announce(dirs);
+            WorkerSession s = session.get();
+            if (s != null) {
+                s.confineTo(dirs);
+            }
+            info.put("allowedDirs", dirs.stream().map(Object::toString).toList());
+            client.reregister("its allowed directories changed");
+        }, 5, 5, java.util.concurrent.TimeUnit.SECONDS);
     }
 
     /**

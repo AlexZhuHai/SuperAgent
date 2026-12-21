@@ -116,7 +116,7 @@ public final class WorkerClient implements AutoCloseable, RouterConnections.Conn
     }
 
     /**
-     * Connects again so the control plane gets what it registers with afresh (the model lists that came late). Runs go
+     * Connects again so the control plane gets what it registers with afresh (its allowed directories or model lists changed). Runs go
      * on through it, as through any drop.
      */
     public void reregister(String why) {
