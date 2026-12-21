@@ -51,7 +51,23 @@ public record SystemSettingsDto(String agentDefaultModel, String companyName, St
                                  * tokens. Null = not set (its runs record credits, no amount); on a save null keeps
                                  * it and 0 clears it.
                                  */
-                                java.math.BigDecimal qoderCreditPriceCny) {
+                                java.math.BigDecimal qoderCreditPriceCny,
+                                /**
+                                 * One reply of an agent's chat stops after this many minutes and suggests a task: while
+                                 * it runs, the agent's other members wait (0 = no limit; null on a save keeps it).
+                                 */
+                                Integer chatTurnMaxMinutes) {
+
+    public SystemSettingsDto(String agentDefaultModel, String companyName, String companyShortName, String publicUrl,
+                             java.util.List<String> backupModels, Boolean taskFixedModelsOn,
+                             java.util.List<String> taskFixedModels, String codebuddyInternetEnvironment,
+                             Boolean docStyleOn, String docStyleSkill, Integer chatTurnMaxToolCalls,
+                             Double userMonthlyQuotaUsd, String displayCurrency, java.math.BigDecimal cnyExchangeRate,
+                             java.math.BigDecimal qoderCreditPriceCny) {
+        this(agentDefaultModel, companyName, companyShortName, publicUrl, backupModels, taskFixedModelsOn,
+                taskFixedModels, codebuddyInternetEnvironment, docStyleOn, docStyleSkill, chatTurnMaxToolCalls,
+                userMonthlyQuotaUsd, displayCurrency, cnyExchangeRate, qoderCreditPriceCny, null);
+    }
 
     public SystemSettingsDto(String agentDefaultModel, String companyName, String companyShortName, String publicUrl,
                              java.util.List<String> backupModels, Boolean taskFixedModelsOn,
@@ -60,7 +76,7 @@ public record SystemSettingsDto(String agentDefaultModel, String companyName, St
                              Double userMonthlyQuotaUsd, String displayCurrency, java.math.BigDecimal cnyExchangeRate) {
         this(agentDefaultModel, companyName, companyShortName, publicUrl, backupModels, taskFixedModelsOn,
                 taskFixedModels, codebuddyInternetEnvironment, docStyleOn, docStyleSkill, chatTurnMaxToolCalls,
-                userMonthlyQuotaUsd, displayCurrency, cnyExchangeRate, null);
+                userMonthlyQuotaUsd, displayCurrency, cnyExchangeRate, null, null);
     }
 
     public SystemSettingsDto(String agentDefaultModel, String companyName, String companyShortName, String publicUrl,

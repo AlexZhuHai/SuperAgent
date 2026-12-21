@@ -113,7 +113,7 @@ class SettingsServiceTest {
     }
 
     @Test
-    void theMonthlyQuotaAndTheToolCallLimitKeepZeroAsNoLimit() {
+    void theMonthlyQuotaAndTheChatTurnLimitsKeepZeroAsNoLimit() {
         assertThat(service.userMonthlyQuotaUsd()).isEqualTo(500); // until an admin sets another; 0 is kept as "no limit"
         service.update("admin", new SystemSettingsDto(null, "OKG", null, null, null, null, null, null, null, null, null, 0.0));
         assertThat(service.userMonthlyQuotaUsd()).isZero();
@@ -125,6 +125,16 @@ class SettingsServiceTest {
         assertThat(service.get().chatTurnMaxToolCalls()).isZero(); // no limit
         assertThatThrownBy(() -> service.update("admin", new SystemSettingsDto(null, "OKG", null, null, null, null, null, null, null,
                 null, 3, null))).hasMessageContaining("工具调用上限");
+
+        assertThat(service.chatTurnMaxMinutes()).isEqualTo(10); // a chat talks things over: held to 10 minutes a reply
+        service.update("admin", turnMinutes(0));
+        assertThat(service.get().chatTurnMaxMinutes()).isZero(); // no limit
+        assertThatThrownBy(() -> service.update("admin", turnMinutes(1))).hasMessageContaining("时长上限");
+    }
+
+    private static SystemSettingsDto turnMinutes(int minutes) {
+        return new SystemSettingsDto(null, "OKG", null, null, null, null, null, null, null, null, null, null, null, null,
+                null, minutes);
     }
 
     @Test

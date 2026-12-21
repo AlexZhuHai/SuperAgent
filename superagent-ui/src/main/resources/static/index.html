@@ -2463,6 +2463,8 @@
   <section class="settings-card">
                 <label class="field"><span class="field__label"><span data-i18n="settings.chatMaxToolCalls">Tool calls per reply at most</span><span class="tip" tabindex="0" role="button" aria-label="?">?<span class="tip__bubble" role="tooltip" data-i18n="settings.chatMaxToolCallsHint">Every tool call re-reads the whole conversation. A reply that reaches this many stops and suggests turning the work into a task (0 = no limit).</span></span></span>
                   <input type="number" id="sfChatMaxToolCalls" min="0" max="2000" step="10" /></label>
+                <label class="field"><span class="field__label"><span data-i18n="settings.chatMaxMinutes">Minutes per reply at most</span><span class="tip" tabindex="0" role="button" aria-label="?">?<span class="tip__bubble" role="tooltip" data-i18n="settings.chatMaxMinutesHint">While an agent replies, its other members wait. A reply that runs this long stops and suggests turning the work into a task (0 = no limit).</span></span></span>
+                  <input type="number" id="sfChatMaxMinutes" min="0" max="240" step="1" /></label>
               </section>
   <section class="settings-card">
                 <h3 class="settings-card__title" data-i18n="settings.sectionDocStyle">Document standard</h3>

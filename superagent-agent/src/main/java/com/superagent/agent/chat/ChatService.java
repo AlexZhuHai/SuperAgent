@@ -97,6 +97,10 @@ public class ChatService implements org.springframework.context.SmartLifecycle {
     private final Map<String, Cancellation> activeRuns = new ConcurrentHashMap<>();
     /** The turn in flight per agent (or per session, for agent-less chats) — one at a time, visible to every member. */
     private final Map<String, LiveTurn> liveTurns = new ConcurrentHashMap<>();
+    /** Messages waiting for their agent's running turn to end, by agent; guarded by {@link #turnLine}. */
+    private final Map<String, java.util.Deque<Waiting>> waiting = new java.util.HashMap<>();
+    /** Taking, handing over and releasing an agent's turn, and its line, happen under this lock. */
+    private final Object turnLine = new Object();
     /** The company-wide live turns (null in tests without storage): what other routers read, and where they read ours. */
     private com.superagent.core.chat.LiveTurnStore liveStore;
     private com.superagent.core.chat.LiveTurnNotifier liveNotifier;
@@ -121,6 +125,12 @@ public class ChatService implements org.springframework.context.SmartLifecycle {
     private java.time.Duration shutdownGrace = java.time.Duration.ofSeconds(120);
     private final ExecutorService executor = Executors.newCachedThreadPool(r -> {
         Thread t = new Thread(r, "agent-turn");
+        t.setDaemon(true);
+        return t;
+    });
+    /** Ends a reply that went past the company's time limit for one. */
+    private final java.util.concurrent.ScheduledExecutorService turnClock = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "chat-turn-clock");
         t.setDaemon(true);
         return t;
     });
@@ -639,13 +649,42 @@ public class ChatService implements org.springframework.context.SmartLifecycle {
         return out;
     }
 
-    /** Every session the agent has had, oldest first, each with its messages — the agent's whole conversation. */
+    /**
+     * The agent's whole conversation, in the order it was said. A shared agent's members each go on in their own
+     * session, so sessions overlap in time: their messages are merged by time, and a new segment starts wherever
+     * the next message comes from another session (the same session can have several segments).
+     */
     public List<ChatSegmentDto> agentHistory(String agentId) {
+        List<ChatSession> sessions = historySessions(agentId);
+        List<ChatMessage> said = new ArrayList<>();
+        sessions.forEach(s -> said.addAll(store.listMessages(s.id())));
+        // Stable: equal times keep session order, then each session's own order.
+        said.sort(Comparator.comparing(ChatMessage::createdAt));
+        java.util.Map<String, Instant> started = new java.util.HashMap<>();
+        sessions.forEach(s -> started.put(s.id(), s.createdAt()));
+        List<ChatSegmentDto> segments = new ArrayList<>();
+        String current = null;
+        List<MessageDto> run = null;
+        for (ChatMessage m : said) {
+            if (!m.sessionId().equals(current)) {
+                current = m.sessionId();
+                run = new ArrayList<>();
+                segments.add(new ChatSegmentDto(current, started.get(current), run));
+            }
+            run.add(toMessageDto(current, m));
+        }
+        return segments;
+    }
+
+    /** The sessions {@link #agentHistory} reads, oldest first. */
+    public List<String> agentHistorySessions(String agentId) {
+        return historySessions(agentId).stream().map(ChatSession::id).toList();
+    }
+
+    private List<ChatSession> historySessions(String agentId) {
         return store.listSessionsByAgent(agentId).stream()
                 .filter(s -> s.status() != SessionStatus.DELETED)
                 .sorted(Comparator.comparing(ChatSession::createdAt))
-                .map(s -> new ChatSegmentDto(s.id(), s.createdAt(),
-                        store.listMessages(s.id()).stream().map(m -> toMessageDto(s.id(), m)).toList()))
                 .toList();
     }
 
@@ -805,28 +844,54 @@ public class ChatService implements org.springframework.context.SmartLifecycle {
         if (agent != null && projects != null && projects.archived(agent.id())) {
             throw new IllegalArgumentException("这个 Agent 所在的项目已归档，只能查看，不能再对话");
         }
-        // One turn at a time: in a shared agent, another member's turn may be running.
-        // Occupy the slot *before* sessionForTurn so the too-long check (which may block up to 90s waiting
-        // for a handoff summary) doesn't widen the race window between the busy-check and the reservation.
+        // One turn at a time: in a shared agent, another member's turn may be running. The message then waits in
+        // line and starts when the turns ahead of it end (nothing is saved until then, so a question stays next to
+        // its answer). Occupy the slot *before* sessionForTurn so the too-long check (which may block up to 90s
+        // waiting for a handoff summary) doesn't widen the race window between the busy-check and the reservation.
         String liveKey = agent != null ? agent.id() : sessionId;
-        LiveTurn earlyLive = agent != null ? new LiveTurn(user, displayName(user), Instant.now()) : null;
-        if (earlyLive != null) {
-            LiveTurn existing = liveTurns.putIfAbsent(liveKey, earlyLive);
-            if (existing != null) {
-                throw new ChatBusyException(existing.byName() + " 触发的回复正在进行中，请稍候");
+        TurnRequest request = new TurnRequest(content, uploads, fileIds, user, pickedModel, requestedEffort, timer);
+        LiveTurn earlyLive = null;
+        if (agent != null) {
+            LiveTurn mine = new LiveTurn(user, displayName(user), Instant.now());
+            synchronized (turnLine) {
+                LiveTurn running = liveTurns.putIfAbsent(liveKey, mine);
+                if (running != null) {
+                    return queueBehind(liveKey, running, mine.byName(), session, agent, special, request);
+                }
             }
+            earlyLive = mine;
         } else {
             LiveTurn running = liveTurns.get(liveKey);
             if (running != null) {
                 throw new ChatBusyException(running.byName() + " 触发的回复正在进行中，请稍候");
             }
         }
+        return begin(session, agent, special, liveKey, earlyLive, request, null);
+    }
+
+    /** What one message asks for, kept as sent while it waits in line. */
+    private record TurnRequest(String content, List<ImageUploadDto> uploads, List<String> fileIds, String user,
+                               String pickedModel, String requestedEffort, com.superagent.core.timing.TurnTimer timer) {
+    }
+
+    /**
+     * Starts the turn in the slot already taken ({@code earlyLive}; null for a session without an agent), streaming
+     * to {@code given} when the message waited in line, else to a new stream.
+     */
+    private SseEmitter begin(ChatSession session, Agent agent, AgentTurnCustomizer special, String liveKey,
+                             LiveTurn earlyLive, TurnRequest request, SseEmitter given) {
+        String sessionId = session.id();
+        String content = request.content();
+        List<ImageUploadDto> uploads = request.uploads();
+        List<String> fileIds = request.fileIds();
+        String user = request.user();
+        String pickedModel = request.pickedModel();
+        String requestedEffort = request.requestedEffort();
+        com.superagent.core.timing.TurnTimer timer = request.timer();
         // The agent's turn may be running on another router: live turns are company-wide, and still one at a time.
         com.superagent.core.chat.LiveTurnRow elsewhere = runningElsewhere(agent != null ? agent.id() : null, sessionId);
         if (elsewhere != null) {
-            if (earlyLive != null) {
-                liveTurns.remove(liveKey, earlyLive);
-            }
+            release(liveKey, earlyLive);
             throw new ChatBusyException((elsewhere.byName() == null ? "有人" : elsewhere.byName())
                     + " 触发的回复正在进行中，请稍候");
         }
@@ -878,11 +943,11 @@ public class ChatService implements org.springframework.context.SmartLifecycle {
             prompt = "[" + displayName(user) + "]：" + prompt;
         }
 
-        SseEmitter emitter = new SseEmitter(sseTimeoutMs);
+        SseEmitter emitter = given != null ? given : newStream(streamTimeoutMs(0));
         String assistantMessageId = UUID.randomUUID().toString();
         Cancellation cancellation = new Cancellation();
         if (shuttingDown) {
-            liveTurns.remove(liveKey, earlyLive); // release the early reservation
+            release(liveKey, earlyLive); // release the early reservation
             throw new ChatBusyException("服务正在重启，请稍后再发送");
         }
         // Upgrade the early placeholder (no-agent sessions didn't reserve yet).
@@ -918,15 +983,15 @@ public class ChatService implements org.springframework.context.SmartLifecycle {
                         runTurn(agent, turn, agentType, runner, model, systemPrompt, agentMemory, turnPrompt, attached,
                                 user, userMessageId, assistantMessageId, new TurnStream(emitter, live, agent, special, timer, turnEffort), cancellation));
             } finally {
-                liveTurns.remove(liveKey, live);
                 live.finish(liveStore, com.superagent.core.chat.LiveTurnRow.DONE);
+                release(liveKey, live);
                 live.end();
             }
         }));
         return emitter;
         } catch (RuntimeException | Error e) {
             // sessionForTurn or other setup threw: release the early reservation so the next message isn't blocked
-            liveTurns.remove(liveKey, earlyLive);
+            release(liveKey, earlyLive);
             throw e;
         }
     }
@@ -1163,6 +1228,11 @@ public class ChatService implements org.springframework.context.SmartLifecycle {
      * router, the stop is passed on as {@code user} (the caller), who the owner router authorizes again.
      */
     public void stopGeneration(String sessionId, String user) {
+        // A message of the user's still waiting in line is taken out of it instead of stopping the running reply.
+        String inLine = store.findSession(sessionId).map(ChatSession::agentId).filter(a -> !a.isBlank()).orElse(null);
+        if (inLine != null && user != null && withdraw(inLine, user, "已取消排队，这条消息没有发出")) {
+            return;
+        }
         boolean local = activeRuns.containsKey(sessionId);
         Optional.ofNullable(activeRuns.get(sessionId)).ifPresent(Cancellation::cancel);
         Optional<String> agentId = store.findSession(sessionId).map(ChatSession::agentId).filter(a -> !a.isBlank());
@@ -1227,6 +1297,11 @@ public class ChatService implements org.springframework.context.SmartLifecycle {
                 + "也可以回复「继续」接着做。";
     }
 
+    static String timeCapNote(int minutes) {
+        return "\n\n⏱️ 这一轮已经做了 " + minutes + " 分钟，先停在这里：回复期间，其他成员发的消息都要排队等。"
+                + "要做这么久的事更适合建成任务来做——回复「建成任务」我来整理任务参数；也可以回复「继续」接着做。";
+    }
+
     /** The reply as stored: what was said, then the error if the turn failed, or that it was stopped. */
     static String storedReply(String text, String error, boolean cancelled) {
         String said = text == null ? "" : text;
@@ -1262,6 +1337,18 @@ public class ChatService implements org.springframework.context.SmartLifecycle {
         long startedAt = System.currentTimeMillis();
         boolean retried = false;
         boolean saved = false;
+        // A chat is for talking things over, and the agent's other members wait while it replies: past the limit
+        // the reply stops and suggests a task. The SuperAgent is one person's own, so nobody waits on it.
+        int maxMinutes = agent == null || emitter.special() != null || settingsService == null ? 0
+                : settingsService.chatTurnMaxMinutes();
+        java.util.concurrent.atomic.AtomicBoolean overTime = new java.util.concurrent.atomic.AtomicBoolean();
+        java.util.concurrent.ScheduledFuture<?> clock = maxMinutes <= 0 ? null : turnClock.schedule(() -> {
+            if (!cancellation.isCancelled()) {
+                overTime.set(true);
+                log.info("session {}: reply stopped after {} minutes", session.id(), maxMinutes);
+                cancellation.cancel();
+            }
+        }, maxMinutes, java.util.concurrent.TimeUnit.MINUTES);
         try {
             Attempt attempt = attempt(session, agentType, runner, model, systemPrompt, agentMemory, prompt, attached,
                     user, userMessageId, assistantMessageId, emitter, cancellation);
@@ -1303,6 +1390,11 @@ public class ChatService implements org.springframework.context.SmartLifecycle {
                     }
                 }
             }
+            if (overTime.get()) {
+                String note = timeCapNote(maxMinutes);
+                attempt = new Attempt(attempt.session(), attempt.text() + note, attempt.error(), attempt.agentSessionId());
+                send(emitter, new StreamEventDto("text", -1, note));
+            }
             store.appendMessage(new ChatMessage(assistantMessageId, attempt.session().id(),
                     MessageRole.ASSISTANT, storedReply(attempt.text(), attempt.error(), cancellation.isCancelled()), Instant.now()));
             saved = true;
@@ -1338,6 +1430,9 @@ public class ChatService implements org.springframework.context.SmartLifecycle {
                 emitter.sender().complete();
             }
         } finally {
+            if (clock != null) {
+                clock.cancel(false);
+            }
             activeRuns.remove(session.id(), cancellation);
             synchronized (activeRuns) {
                 activeRuns.notifyAll();
@@ -1809,6 +1904,160 @@ public class ChatService implements org.springframework.context.SmartLifecycle {
                 m.author(), m.author() == null ? null : displayName(m.author()));
     }
 
+    // --- the line: a member's message sent while another member's turn runs waits for it ---
+
+    /** How many messages may wait for one agent; each person has at most one of them. */
+    static final int MAX_WAITING = 5;
+
+    /** A message in line: its stream is open, nothing is saved yet. */
+    private static final class Waiting {
+        final TurnRequest request;
+        final String byName;
+        final SseEmitter emitter;
+        Runnable start;
+        LiveTurn live;
+
+        Waiting(TurnRequest request, String byName, SseEmitter emitter) {
+            this.request = request;
+            this.byName = byName;
+            this.emitter = emitter;
+        }
+    }
+
+    /** Called holding {@link #turnLine}, with {@code running} in the agent's slot. */
+    private SseEmitter queueBehind(String key, LiveTurn running, String byName, ChatSession session, Agent agent,
+                                   AgentTurnCustomizer special, TurnRequest request) {
+        if (shuttingDown) {
+            throw new ChatBusyException("服务正在重启，请稍后再发送");
+        }
+        java.util.Deque<Waiting> line = waiting.computeIfAbsent(key, k -> new java.util.ArrayDeque<>());
+        if (line.stream().anyMatch(w -> w.request.user().equals(request.user()))) {
+            throw new ChatBusyException("你已经有一条消息在排队，等它开始后再发下一条");
+        }
+        if (line.size() >= MAX_WAITING) {
+            throw new ChatBusyException(running.byName() + " 触发的回复正在进行中，排队的消息也满了，请稍候再发");
+        }
+        Waiting w = new Waiting(request, byName, newStream(streamTimeoutMs(line.size() + 1)));
+        w.start = TenantContext.wrap(() -> startQueued(key, w, session, agent, special));
+        line.addLast(w);
+        log.info("agent {}: {}'s message waits behind {} ({} in line)", key, request.user(), running.by(), line.size());
+        send(w.emitter, queuedEvent(running.byName(), line.size() - 1));
+        return w.emitter;
+    }
+
+    /** Frees the agent's slot taken by {@code live}, or hands it to the first message in line. */
+    private void release(String key, LiveTurn live) {
+        if (live == null) {
+            return;
+        }
+        Waiting next = null;
+        synchronized (turnLine) {
+            if (!liveTurns.remove(key, live)) {
+                return;
+            }
+            java.util.Deque<Waiting> line = waiting.get(key);
+            if (line != null && !shuttingDown) {
+                next = line.pollFirst();
+                if (line.isEmpty()) {
+                    waiting.remove(key);
+                }
+            }
+            if (next != null) {
+                next.live = new LiveTurn(next.request.user(), next.byName, Instant.now());
+                liveTurns.put(key, next.live);
+            }
+        }
+        if (next != null) {
+            announce(key);
+            executor.execute(next.start);
+        }
+    }
+
+    /** Tells each message in line who it waits for and how many are ahead of it. */
+    private void announce(String key) {
+        List<Waiting> line;
+        LiveTurn running;
+        synchronized (turnLine) {
+            line = List.copyOf(waiting.getOrDefault(key, new java.util.ArrayDeque<>()));
+            running = liveTurns.get(key);
+        }
+        for (int i = 0; i < line.size(); i++) {
+            send(line.get(i).emitter, queuedEvent(running == null ? "" : running.byName(), i));
+        }
+    }
+
+    /** The stream a reply goes out on (a test records it instead). */
+    SseEmitter newStream(long timeoutMs) {
+        return new SseEmitter(timeoutMs);
+    }
+
+    private static StreamEventDto queuedEvent(String byName, int ahead) {
+        return new StreamEventDto("queued", -1, "{\"by\":" + jsonString(byName) + ",\"ahead\":" + ahead + "}");
+    }
+
+    private static final com.fasterxml.jackson.databind.ObjectMapper JSON = new com.fasterxml.jackson.databind.ObjectMapper();
+
+    private static String jsonString(String s) {
+        try {
+            return JSON.writeValueAsString(s == null ? "" : s);
+        } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+            return "\"\"";
+        }
+    }
+
+    /** Its turn: the slot is already this message's ({@code w.live}). */
+    private void startQueued(String key, Waiting w, ChatSession session, Agent agent, AgentTurnCustomizer special) {
+        try {
+            Agent current = agentStore.find(agent.id()).orElseThrow(() -> new IllegalStateException("这个 Agent 已经不在了"));
+            ChatSession now = store.findSession(session.id()).orElse(session);
+            begin(now, current, special, key, w.live, w.request, w.emitter);
+        } catch (RuntimeException | Error e) {
+            release(key, w.live); // begin released it already if setup failed; a second time does nothing
+            String why = e.getMessage() == null || e.getMessage().isBlank() ? "消息没能开始处理" : e.getMessage();
+            log.info("agent {}: {}'s message in line couldn't start: {}", key, w.request.user(), why);
+            unqueue(w, why);
+        }
+    }
+
+    /** The message never ran and nothing of it was saved: the page gives the text back. */
+    private void unqueue(Waiting w, String why) {
+        send(w.emitter, new StreamEventDto("unqueued", -1, why));
+        w.emitter.complete();
+    }
+
+    /** Takes {@code user}'s message out of the agent's line; false when they have none there. */
+    private boolean withdraw(String key, String user, String why) {
+        Waiting found = null;
+        synchronized (turnLine) {
+            java.util.Deque<Waiting> line = waiting.get(key);
+            if (line != null) {
+                found = line.stream().filter(w -> w.request.user().equals(user)).findFirst().orElse(null);
+                if (found != null) {
+                    line.remove(found);
+                    if (line.isEmpty()) {
+                        waiting.remove(key);
+                    }
+                }
+            }
+        }
+        if (found == null) {
+            return false;
+        }
+        unqueue(found, why);
+        announce(key);
+        return true;
+    }
+
+    /**
+     * How long a reply's stream stays open: its own turn, after the {@code ahead} turns it waits for (each held to
+     * the company's limit for a reply, or the configured stream timeout without one).
+     */
+    private long streamTimeoutMs(int ahead) {
+        int minutes = settingsService == null ? 0 : settingsService.chatTurnMaxMinutes();
+        long turn = minutes <= 0 ? sseTimeoutMs : Math.max(sseTimeoutMs, (minutes + 2) * 60_000L);
+        return turn * (ahead + 1);
+    }
+
     // --- live view of a turn, for the other members of a shared agent ---
 
     /**
@@ -2259,6 +2508,12 @@ public class ChatService implements org.springframework.context.SmartLifecycle {
     public void stop() {
         lifecycleRunning = false;
         shuttingDown = true;
+        List<Waiting> dropped = new ArrayList<>();
+        synchronized (turnLine) {
+            waiting.values().forEach(dropped::addAll);
+            waiting.clear();
+        }
+        dropped.forEach(w -> unqueue(w, "服务正在重启，这条排队的消息没有发出，请稍后重发"));
         if (liveListening != null) {
             try {
                 liveListening.close();

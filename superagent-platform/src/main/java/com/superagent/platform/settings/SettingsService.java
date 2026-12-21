@@ -19,6 +19,12 @@ public class SettingsService {
     static final String TASK_FIXED_ON = "task.fixed-models.on";
     static final String TASK_FIXED_MODELS = "task.fixed-models";
     static final String CHAT_TURN_MAX_TOOL_CALLS = "chat.turn.max-tool-calls";
+    static final String CHAT_TURN_MAX_MINUTES = "chat.turn.max-minutes";
+    /**
+     * An agent's chat is for talking things over; work that takes longer belongs in a task. Its other members wait
+     * while a reply runs, so a reply is held to this by default.
+     */
+    public static final int DEFAULT_CHAT_TURN_MAX_MINUTES = 10;
     static final String USER_MONTHLY_QUOTA = "quota.user.monthly-usd";
     /** Each person's monthly quota (USD) until an admin sets another; 0 = no limit. */
     public static final double DEFAULT_USER_MONTHLY_QUOTA = 500;
@@ -92,7 +98,8 @@ public class SettingsService {
                 trimToNull(all.get(CODEBUDDY_INTERNET_ENV)) == null ? "internal" : all.get(CODEBUDDY_INTERNET_ENV).strip(),
                 !"false".equals(all.get(DOC_STYLE_ON)), trimToNull(all.get(DOC_STYLE_SKILL)),
                 number(all, CHAT_TURN_MAX_TOOL_CALLS, DEFAULT_CHAT_TURN_MAX_TOOL_CALLS), decimal(all, USER_MONTHLY_QUOTA, userMonthlyDefault()),
-                currency(all), cnyRate(all), positive(all.get(QODER_CREDIT_CNY)));
+                currency(all), cnyRate(all), positive(all.get(QODER_CREDIT_CNY)),
+                number(all, CHAT_TURN_MAX_MINUTES, DEFAULT_CHAT_TURN_MAX_MINUTES));
     }
 
     /** The currency usage amounts are shown in: USD (the default) or CNY. */
@@ -207,6 +214,8 @@ public class SettingsService {
         String url = request.publicUrl() == null ? null : publicUrl(request.publicUrl());
         Integer toolCalls = request.chatTurnMaxToolCalls() == null ? null
                 : request.chatTurnMaxToolCalls() == 0 ? 0 : bounded(request.chatTurnMaxToolCalls(), 10, 2000, "单轮对话的工具调用上限");
+        Integer turnMinutes = request.chatTurnMaxMinutes() == null ? null
+                : request.chatTurnMaxMinutes() == 0 ? 0 : bounded(request.chatTurnMaxMinutes(), 3, 240, "单轮对话的时长上限（分钟）");
         String companyName = name(request.companyName(), 100);
         String shortName = name(request.companyShortName(), 20);
         String currency = request.displayCurrency() == null ? null : requireCurrency(request.displayCurrency());
@@ -238,6 +247,9 @@ public class SettingsService {
         if (toolCalls != null) {
             store.put(CHAT_TURN_MAX_TOOL_CALLS, String.valueOf(toolCalls));
         }
+        if (turnMinutes != null) {
+            store.put(CHAT_TURN_MAX_MINUTES, String.valueOf(turnMinutes));
+        }
         if (request.docStyleOn() != null) {
             store.put(DOC_STYLE_ON, String.valueOf(request.docStyleOn()));
         }
@@ -258,7 +270,7 @@ public class SettingsService {
         }
         diff(actor, "company", before, AGENT_DEFAULT_MODEL, COMPANY_NAME, COMPANY_SHORT_NAME, BACKUP_MODELS,
                 TASK_FIXED_MODELS, TASK_FIXED_ON, PUBLIC_URL, USER_MONTHLY_QUOTA, CHAT_TURN_MAX_TOOL_CALLS,
-                DOC_STYLE_ON, DOC_STYLE_SKILL, DISPLAY_CURRENCY, CNY_RATE, QODER_CREDIT_CNY, CODEBUDDY_INTERNET_ENV);
+                CHAT_TURN_MAX_MINUTES, DOC_STYLE_ON, DOC_STYLE_SKILL, DISPLAY_CURRENCY, CNY_RATE, QODER_CREDIT_CNY, CODEBUDDY_INTERNET_ENV);
         return get();
     }
 
@@ -486,6 +498,10 @@ public class SettingsService {
 
     public int chatTurnMaxToolCalls() {
         return number(store.all(), CHAT_TURN_MAX_TOOL_CALLS, DEFAULT_CHAT_TURN_MAX_TOOL_CALLS);
+    }
+
+    public int chatTurnMaxMinutes() {
+        return number(store.all(), CHAT_TURN_MAX_MINUTES, DEFAULT_CHAT_TURN_MAX_MINUTES);
     }
 
     private static double decimal(Map<String, String> all, String key, double fallback) {
