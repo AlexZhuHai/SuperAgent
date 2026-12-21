@@ -37,6 +37,15 @@ public class KnowledgeIndexService implements KnowledgeIndex {
     private final org.springframework.beans.factory.ObjectProvider<UsageRecorder> usage;
     private KnowledgeSearchSettings settings; // optional: vectors off skips the embedding at indexing too
     private KnowledgeSourceStore sources; // optional: no store means states aren't kept
+    /**
+     * Where vectors are computed. Off the caller's thread in the running server: a model the company runs on CPUs takes
+     * about a second per chunk, and an upload must not wait minutes for a long document's vectors.
+     */
+    private java.util.concurrent.Executor embedder = java.util.concurrent.Executors.newSingleThreadExecutor(work -> {
+        Thread thread = new Thread(work, "knowledge-embed");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     void setSearchSettings(KnowledgeSearchSettings settings) {
@@ -59,6 +68,11 @@ public class KnowledgeIndexService implements KnowledgeIndex {
     /** For callers that already hold the recorder (tests): the same instance is returned every time. */
     public KnowledgeIndexService(KnowledgeChunkStore chunks, KnowledgeEmbeddingService embeddings, UsageRecorder usage) {
         this(chunks, embeddings, of(usage));
+        this.embedder = Runnable::run; // a test sees the vectors as soon as the text is indexed
+    }
+
+    void setEmbedder(java.util.concurrent.Executor embedder) {
+        this.embedder = embedder;
     }
 
     private static org.springframework.beans.factory.ObjectProvider<UsageRecorder> of(UsageRecorder usage) {
@@ -197,8 +211,9 @@ public class KnowledgeIndexService implements KnowledgeIndex {
     }
 
     /**
-     * Computes and stores the vectors of freshly indexed chunks, when the company has an embedding model. A failure
-     * leaves them for the backfill: indexing the text must not fail because the model is unreachable.
+     * Computes and stores the vectors of freshly indexed chunks, when the company has an embedding model: after the
+     * text is indexed, not as part of it. A failure leaves them for the backfill: indexing the text must not fail
+     * because the model is unreachable.
      */
     private void embed(List<KnowledgeChunk> chunksOfSource) {
         if (settings != null && KnowledgeSearchSettings.OFF.equals(settings.current().vectorMode())) {
@@ -208,6 +223,15 @@ public class KnowledgeIndexService implements KnowledgeIndex {
         if (config == null || chunksOfSource.isEmpty()) {
             return;
         }
+        List<KnowledgeChunk> fresh = List.copyOf(chunksOfSource);
+        Runnable work = () -> embedNow(fresh, config);
+        // The company goes with the work: the other thread has none of its own.
+        Optional<String> company = com.superagent.core.tenant.TenantContext.current();
+        embedder.execute(company.isPresent()
+                ? () -> com.superagent.core.tenant.TenantContext.run(company.get(), work) : work);
+    }
+
+    private void embedNow(List<KnowledgeChunk> chunksOfSource, KnowledgeEmbeddingService.Config config) {
         try {
             for (int from = 0; from < chunksOfSource.size(); from += EMBED_BATCH) {
                 List<KnowledgeChunk> batch = chunksOfSource.subList(from, Math.min(chunksOfSource.size(), from + EMBED_BATCH));

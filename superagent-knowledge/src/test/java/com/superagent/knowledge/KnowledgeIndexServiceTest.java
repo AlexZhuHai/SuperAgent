@@ -69,6 +69,30 @@ class KnowledgeIndexServiceTest {
     }
 
     @Test
+    void theTextIsIndexedBeforeItsVectorsAreComputed() {
+        List<KnowledgeChunk> stored = new ArrayList<>();
+        int[] embedCalls = {0};
+        KnowledgeIndexService index = new KnowledgeIndexService(new KnowledgeSearchServiceTest.Chunks() {
+            @Override
+            public void replaceSource(String baseId, String sourceType, String sourceId, List<KnowledgeChunk> chunks) {
+                stored.addAll(chunks);
+            }
+        }, Embeddings.answering(new float[]{1, 0}, "m", 2, 5), (context, tokens) -> {
+            embedCalls[0]++;
+            return 0.0;
+        });
+        List<Runnable> later = new ArrayList<>();
+        index.setEmbedder(later::add); // the running server: a thread of its own
+
+        index.changed("file", "f1", "Doc", "部署步骤", "ada", null, null, Instant.EPOCH);
+
+        assertThat(stored).as("an upload does not wait for the model").hasSize(1);
+        assertThat(embedCalls[0]).isZero();
+        later.forEach(Runnable::run);
+        assertThat(embedCalls[0]).isEqualTo(1);
+    }
+
+    @Test
     void piecesBecomeOneChunkEachWithTheirOwnPlace() {
         List<KnowledgeChunk> stored = new ArrayList<>();
         KnowledgeIndexService index = new KnowledgeIndexService(new KnowledgeSearchServiceTest.Chunks() {
