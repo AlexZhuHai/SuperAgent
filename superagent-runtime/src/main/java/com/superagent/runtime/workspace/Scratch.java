@@ -6,6 +6,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.util.List;
 import java.util.UUID;
 
 /**
@@ -46,6 +47,25 @@ public final class Scratch implements AutoCloseable {
         }
         CliMachines.Scratchspace at = machines.scratchFor(user, agentId, cli).orElseThrow(() -> new IOException(
                 "没有在线的 Worker 能跑" + (cli == null ? "它" : " " + cli) + "：请启动一台，或打开你电脑上的 Worker"));
+        return at(at, cli, prefix, onOwnSignIn);
+    }
+
+    /**
+     * One on the own computer of the first of {@code users} with one online, for a run on a CLI there that can use the
+     * account it's signed in to ({@code onOwnSignIn}). None of theirs online: an IOException saying so.
+     */
+    public static Scratch openOnTheirComputer(CliMachines machines, List<String> users, String prefix,
+                                              java.util.function.Predicate<String> onOwnSignIn) throws IOException {
+        CliMachines.Scratchspace at = machines == null ? null : users.stream().filter(java.util.Objects::nonNull).distinct()
+                .map(machines::ownScratchFor).flatMap(java.util.Optional::stream).findFirst().orElse(null);
+        if (at == null) {
+            throw new IOException("你的电脑不在线：打开电脑上的 Worker 后再试");
+        }
+        return at(at, null, prefix, onOwnSignIn);
+    }
+
+    private static Scratch at(CliMachines.Scratchspace at, String cli, String prefix,
+                              java.util.function.Predicate<String> onOwnSignIn) throws IOException {
         String runs = cli;
         if (at.ownComputer()) {
             runs = cli != null && at.clis().contains(cli) && onOwnSignIn.test(cli) ? cli

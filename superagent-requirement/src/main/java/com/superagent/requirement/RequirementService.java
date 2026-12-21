@@ -763,6 +763,9 @@ public class RequirementService implements RequirementTaskLinks, com.superagent.
                 record(now, "REFINED", "主 Agent 补全了说明和标签", null, null, "system");
             } catch (RuntimeException ex) {
                 log.warn("filling in requirement {} failed: {}", r.ref(), ex.getMessage());
+                // On the requirement too: the person was told it's being filled in, and nothing else would say it wasn't.
+                record(r, "REFINE_FAILED", "主 Agent 没能补全说明，请手动补充",
+                        clip(ex.getMessage() == null ? ex.toString() : ex.getMessage(), 200), null, "system");
             }
         }));
     }
