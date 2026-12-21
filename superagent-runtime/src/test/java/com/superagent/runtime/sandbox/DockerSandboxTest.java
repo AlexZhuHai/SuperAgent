@@ -109,13 +109,8 @@ class DockerSandboxTest {
             first.environment().putAll(env);
             box.confine(first, ws, List.of()).run();
             assertThat(first.command()).startsWith(fake.toString(), "run");
-            assertThat(waitFor(() -> {
-                try {
-                    return Files.readAllLines(log).stream().anyMatch(l -> l.startsWith("create "));
-                } catch (Exception e) {
-                    return false;
-                }
-            }, Duration.ofSeconds(15))).as("one container made ahead").isTrue();
+            // Ready means in the pool, which is after its docker create returned: the line in the log comes earlier.
+            assertThat(waitFor(() -> box.warmReady() > 0, Duration.ofSeconds(15))).as("one container made ahead").isTrue();
 
             ProcessBuilder second = new ProcessBuilder("/usr/bin/claude", "-p", "second");
             second.environment().clear();
