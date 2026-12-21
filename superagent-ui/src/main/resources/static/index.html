@@ -1330,6 +1330,20 @@
             <button type="button" class="btn" id="kbaRebuild" data-i18n="kb2.rebuild">Rebuild file index</button>
           </div>
         </section>
+        <section class="settings-card" id="kbaEmbEndpoint">
+          <h3 class="settings-card__title" data-i18n="kb2.embOwnTitle">Your own embedding service</h3>
+          <p class="admin__sub" data-i18n="kb2.embOwnSub">Optional. An OpenAI-compatible embedding service used in place of the company's API Keys: a provider's, or a model you run yourself (an internal address is fine). Blank address or model goes back to the API Keys.</p>
+          <label class="field"><span data-i18n="kb2.embOwnUrl">Endpoint (OpenAI-compatible, e.g. http://10.0.0.8:11434/v1)</span>
+            <input type="url" id="kbaEmbOwnUrl" placeholder="http://10.0.0.8:11434/v1" /></label>
+          <label class="field"><span data-i18n="kb2.embModel">Model</span>
+            <input type="text" id="kbaEmbOwnModel" placeholder="bge-m3" /></label>
+          <label class="field"><span data-i18n="kb2.visKey">API key</span>
+            <input type="password" id="kbaEmbOwnKey" autocomplete="off" /></label>
+          <p class="kn-hit__meta" data-i18n="kb2.embOwnKeyHint">A self-hosted model usually needs no key. Empty keeps the saved key; changing the address clears it.</p>
+          <div class="wk-created__actions">
+            <button type="button" class="btn btn--primary" id="kbaEmbOwnSave" data-i18n="kb2.embSave">Save</button>
+          </div>
+        </section>
         </div>
 
         <div data-kba-panel="parse" hidden>

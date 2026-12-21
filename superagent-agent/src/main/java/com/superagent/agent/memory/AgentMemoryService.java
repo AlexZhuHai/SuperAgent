@@ -1060,14 +1060,18 @@ public class AgentMemoryService implements TaskMemoryHook {
 
     private String runCheap(Agent agent, String prompt, String source, Cancellation cancellation, String payerUserId,
                             String turnId) {
-        var choice = memoryModel();
-        String model = choice.model();
-        AgentType type = choice.type();
+        String model = null;
+        AgentType type = null;
         com.superagent.runtime.workspace.Scratch scratch;
         try {
+            var choice = memoryModel();
+            model = choice.model();
+            type = choice.type();
             // Where the payer's runs of this agent go: on their own computer, their CLI's own sign-in and default model.
             scratch = com.superagent.runtime.workspace.Scratch.openFor(machines, payerUserId, agent.id(), type.cliName(),
                     "memory-", cli -> AgentRunner.onOwnSignIn(runners, cli));
+        } catch (NoMemoryModel none) {
+            scratch = onPayersComputer(payerUserId, none);
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -1122,9 +1126,26 @@ public class AgentMemoryService implements TaskMemoryHook {
         return out;
     }
 
+    /**
+     * A company with no model of its own (its work runs on its employees' computers) still gets its memory kept: the
+     * run goes to the payer's own computer, on a CLI's sign-in there, and counts as theirs. Their computer offline:
+     * {@code none} again, so this round is skipped and tried later.
+     */
+    private com.superagent.runtime.workspace.Scratch onPayersComputer(String payerUserId, NoMemoryModel none) {
+        try {
+            return com.superagent.runtime.workspace.Scratch.openOnTheirComputer(machines,
+                    java.util.Collections.singletonList(payerUserId), "memory-",
+                    cli -> AgentRunner.onOwnSignIn(runners, cli));
+        } catch (IOException e) {
+            throw new NoMemoryModel(none.getMessage() + "（负责人的电脑上也跑不了：" + e.getMessage() + "）");
+        }
+    }
+
     private record MemoryModel(String model, AgentType type) { }
 
     private static final class NoMemoryModel extends RuntimeException {
+        NoMemoryModel(String message) { super(message); }
+
         NoMemoryModel() { super("没有可用的模型及凭证；请启用可用模型，配置健康的 Key 或启用已登录的本地 Codex。"); }
     }
 

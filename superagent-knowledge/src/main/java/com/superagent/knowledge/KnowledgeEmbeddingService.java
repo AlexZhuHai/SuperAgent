@@ -22,6 +22,9 @@ import java.util.Optional;
  * {@code POST {base}/embeddings} call on the company's API key pool (the same endpoint and key the CLIs run on).
  * The admin only picks the model — by default the standard tier's recommended one — and vectors are on as soon as
  * both a model and a key are there; without them the built-in base is searched by text only.
+ *
+ * <p>A company may instead name an embedding service of its own ({@link KnowledgeEmbeddingEndpoint}): then the address,
+ * model and key all come from there and the pool is not asked.
  */
 @Component
 public class KnowledgeEmbeddingService {
@@ -45,6 +48,7 @@ public class KnowledgeEmbeddingService {
     private final SystemSettingStore settings;
     private ApiKeyService keys; // optional: null in tests
     private ModelRouter models; // optional: null in tests
+    private KnowledgeEmbeddingEndpoint endpoint; // optional: null in tests
 
     public KnowledgeEmbeddingService(SystemSettingStore settings) {
         this.settings = settings;
@@ -53,6 +57,16 @@ public class KnowledgeEmbeddingService {
     @Autowired(required = false)
     void setKeys(ApiKeyService keys) {
         this.keys = keys;
+    }
+
+    @Autowired(required = false)
+    void setEndpoint(KnowledgeEmbeddingEndpoint endpoint) {
+        this.endpoint = endpoint;
+    }
+
+    /** The company's own embedding service, when it saved one. */
+    private Optional<KnowledgeEmbeddingEndpoint.Config> own() {
+        return endpoint == null ? Optional.empty() : endpoint.config();
     }
 
     @Autowired(required = false)
@@ -78,8 +92,12 @@ public class KnowledgeEmbeddingService {
         return models == null ? null : models.recommendedModel(DEFAULT_TIER).orElse(null);
     }
 
-    /** The model vectors run on: the chosen one, else the default; null when there is none. */
+    /** The model vectors run on: the own service's, else the chosen one, else the default; null when there is none. */
     public String model() {
+        var own = own();
+        if (own.isPresent()) {
+            return own.get().model();
+        }
         String chosen = chosenModel();
         return chosen != null ? chosen : defaultModel();
     }
@@ -91,6 +109,10 @@ public class KnowledgeEmbeddingService {
 
     /** Vectors are on when there is a model and an API key an embedding call could use. */
     public Optional<Config> config() {
+        var own = own();
+        if (own.isPresent()) {
+            return Optional.of(new Config(own.get().model()));
+        }
         String model = model();
         if (model == null || keys == null || keys.openAiCredential().isEmpty()) {
             return Optional.empty();
@@ -121,11 +143,13 @@ public class KnowledgeEmbeddingService {
         if (texts.isEmpty()) {
             return new EmbeddingResult(List.of(), 0);
         }
-        ApiKeyService.PoolCredential credential = keys == null ? null : keys.openAiCredential().orElse(null);
-        if (credential == null) {
+        var own = own();
+        ApiKeyService.PoolCredential credential = own.isPresent() || keys == null ? null
+                : keys.openAiCredential().orElse(null);
+        if (own.isEmpty() && credential == null) {
             throw new IllegalStateException("没有可用的 API Key");
         }
-        String key = credential.credential().apiKey();
+        String key = own.isPresent() ? endpoint.key() : credential.credential().apiKey();
         StringBuilder body = new StringBuilder("{\"model\":").append(quote(model)).append(",\"input\":[");
         for (int i = 0; i < texts.size(); i++) {
             body.append(i == 0 ? "" : ",").append(quote(texts.get(i)));
@@ -133,8 +157,9 @@ public class KnowledgeEmbeddingService {
         body.append("]}");
 
         // The pool owns the trust decision for its endpoint (an internal gateway is allowed, link-local / metadata is not).
-        URI endpoint = keys.checkEndpoint(stripSlash(credential.credential().baseUrl()) + "/embeddings");
-        HttpRequest.Builder request = HttpRequest.newBuilder(endpoint)
+        URI target = own.isPresent() ? endpoint.embeddingsUri(own.get())
+                : keys.checkEndpoint(stripSlash(credential.credential().baseUrl()) + "/embeddings");
+        HttpRequest.Builder request = HttpRequest.newBuilder(target)
                 .timeout(TIMEOUT)
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(body.toString()));

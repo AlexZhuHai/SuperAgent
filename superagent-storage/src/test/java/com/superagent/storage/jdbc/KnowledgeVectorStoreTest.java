@@ -42,6 +42,8 @@ class KnowledgeVectorStoreTest {
 
         assertThat(store.searchVector(new float[]{1, 0}, "m", 2, "bob", null, null, 10)).as("another person")
                 .isEmpty();
+        assertThat(store.searchVector(new float[]{1, 0}, "m", 2, "bob", null, null, List.of("f-2"), 10))
+                .as("a file of their project").extracting(h -> h.chunk().id()).containsExactly("2");
         TenantContext.run(InCompany.OTHER, () ->
                 assertThat(store.searchVector(new float[]{1, 0}, "m", 2, "ada", null, null, 10))
                         .as("another company").isEmpty());

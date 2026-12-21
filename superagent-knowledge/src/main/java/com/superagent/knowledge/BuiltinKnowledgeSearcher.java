@@ -50,6 +50,20 @@ public class BuiltinKnowledgeSearcher {
         this.usage = usage;
     }
 
+    private com.superagent.core.project.ProjectAccess projects; // optional: null means no projects
+
+    @Autowired(required = false)
+    void setProjects(com.superagent.core.project.ProjectAccess projects) {
+        this.projects = projects;
+    }
+
+    /** The files of the search's project, for a member of it (none for anyone else): colleagues' files count too. */
+    private List<String> projectFiles(KnowledgeSearchQuery query) {
+        return projects == null || query.projectId() == null || query.ownMemory() ? List.of()
+                : projects.itemsInProject(query.projectId(), com.superagent.core.project.ProjectItemKind.FILE,
+                        query.owner());
+    }
+
     @Autowired(required = false)
     void setSearchSettings(KnowledgeSearchSettings settings) {
         this.settings = settings;
@@ -63,15 +77,16 @@ public class BuiltinKnowledgeSearcher {
     public List<KnowledgeHit> search(KnowledgeSearchQuery query) {
         KnowledgeSearchSettings.Settings limits = settings == null ? KnowledgeSearchSettings.DEFAULTS : settings.current();
         int perBase = Math.min(50, Math.max(query.limit() * 3, query.limit()));
+        List<String> projectFiles = projectFiles(query);
         List<KnowledgeChunk> text = chunks.search(query.query(), query.owner(), query.agentId(), query.projectId(),
-                perBase).stream().filter(c -> visible(c, query)).toList();
+                projectFiles, perBase).stream().filter(c -> visible(c, query)).toList();
         int snippetChars = limits.snippetChars();
         // Keyword first: when text alone fills what was asked for, the query embedding is not worth paying for.
         if (KnowledgeSearchSettings.OFF.equals(limits.vectorMode())
                 || KnowledgeSearchSettings.AUTO.equals(limits.vectorMode()) && text.size() >= query.limit()) {
             return text.stream().limit(query.limit()).map(c -> hit(c, query.query(), 1.0, snippetChars)).toList();
         }
-        List<VectorHit> vector = nearest(query, perBase).stream().filter(v -> visible(v.chunk(), query)).toList();
+        List<VectorHit> vector = nearest(query, projectFiles, perBase).stream().filter(v -> visible(v.chunk(), query)).toList();
         if (vector.isEmpty()) {
             return text.stream().limit(query.limit()).map(c -> hit(c, query.query(), 1.0, snippetChars)).toList();
         }
@@ -88,7 +103,7 @@ public class BuiltinKnowledgeSearcher {
     }
 
     /** The nearest chunks by meaning, or none when there is no embedding model or the call fails (text still answers). */
-    private List<VectorHit> nearest(KnowledgeSearchQuery query, int limit) {
+    private List<VectorHit> nearest(KnowledgeSearchQuery query, List<String> projectFiles, int limit) {
         KnowledgeEmbeddingService.Config config = embeddings.config().orElse(null);
         if (config == null || query.query() == null || query.query().isBlank()) {
             return List.of();
@@ -101,7 +116,7 @@ public class BuiltinKnowledgeSearcher {
             }
             float[] target = embedded.vectors().get(0);
             return chunks.searchVector(target, config.model(), target.length, query.owner(), query.agentId(),
-                    query.projectId(), limit);
+                    query.projectId(), projectFiles, limit);
         } catch (RuntimeException e) {
             log.warn("knowledge vector search fell back to text: {}", e.getMessage());
             return List.of();

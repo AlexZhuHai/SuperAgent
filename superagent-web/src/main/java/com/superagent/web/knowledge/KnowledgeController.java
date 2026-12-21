@@ -28,6 +28,7 @@ import com.superagent.core.usage.UsageRecord;
 import com.superagent.core.usage.UsageStore;
 import com.superagent.files.FileKnowledgeIndex;
 import com.superagent.knowledge.KnowledgeBaseService;
+import com.superagent.knowledge.KnowledgeEmbeddingEndpoint;
 import com.superagent.knowledge.KnowledgeEmbeddingService;
 import com.superagent.knowledge.KnowledgeVisionService;
 import com.superagent.knowledge.KnowledgeOAuthException;
@@ -101,6 +102,13 @@ public class KnowledgeController {
     @Autowired(required = false)
     void setDocSync(ExternalDocSync docSync) {
         this.docSync = docSync;
+    }
+
+    private KnowledgeEmbeddingEndpoint embeddingEndpoint; // optional: null in tests
+
+    @Autowired(required = false)
+    void setEmbeddingEndpoint(KnowledgeEmbeddingEndpoint embeddingEndpoint) {
+        this.embeddingEndpoint = embeddingEndpoint;
     }
 
     @Autowired(required = false)
@@ -257,6 +265,14 @@ public class KnowledgeController {
         return ApiResponse.ok(view());
     }
 
+    /** Saves the company's own embedding service (external or self-hosted); blank goes back to its API Keys. */
+    @PreAuthorize("hasRole('ADMIN')")
+    @PutMapping(ApiPaths.KNOWLEDGE + "/embedding/endpoint")
+    public ApiResponse<KnowledgeEmbeddingDto> setEmbeddingEndpoint(@RequestBody KnowledgeEmbeddingDto.SetEndpoint request) {
+        embeddingEndpoint.save(request.url(), request.model(), request.key());
+        return ApiResponse.ok(view());
+    }
+
     /** The company's vision model for images and scanned PDFs (never the key). */
     @PreAuthorize("hasRole('ADMIN')")
     @GetMapping(ApiPaths.KNOWLEDGE + "/vision")
@@ -279,11 +295,14 @@ public class KnowledgeController {
 
     private KnowledgeEmbeddingDto view() {
         var config = embeddings.config();
+        var own = embeddingEndpoint == null ? java.util.Optional.<KnowledgeEmbeddingEndpoint.Config>empty()
+                : embeddingEndpoint.config();
         String model = config.map(KnowledgeEmbeddingService.Config::model).orElse(embeddings.model());
         var cov = bases.vectorCoverage(config.isPresent() ? model : null);
         return new KnowledgeEmbeddingDto(config.isPresent(), model, embeddings.chosenModel(),
                 embeddings.defaultModel(), embeddings.availableModels(), bases.textIndexed(), cov.total(),
-                cov.embedded());
+                cov.embedded(), own.map(KnowledgeEmbeddingEndpoint.Config::url).orElse(null),
+                own.map(KnowledgeEmbeddingEndpoint.Config::model).orElse(null));
     }
 
     /** Re-indexes every file of the company now: after an index fix, lost chunks or many failures. */

@@ -21,6 +21,15 @@ public interface KnowledgeChunkStore {
 
     List<KnowledgeChunk> search(String query, String owner, String agentId, String projectId, int limit);
 
+    /**
+     * As {@link #search}, also over the files in {@code fileIds}: the files of the caller's project, which were indexed
+     * under whoever made them (a file can sit in several projects, so its chunks don't name one).
+     */
+    default List<KnowledgeChunk> search(String query, String owner, String agentId, String projectId,
+                                        List<String> fileIds, int limit) {
+        return search(query, owner, agentId, projectId, limit);
+    }
+
     /** One chunk's embedding: the model that produced it, its dimension, and the vector itself. */
     record ChunkVector(String chunkId, String model, int dim, float[] vector) {
     }
@@ -38,6 +47,12 @@ public interface KnowledgeChunkStore {
      */
     List<VectorHit> searchVector(float[] query, String model, int dim, String owner, String agentId, String projectId,
                                  int limit);
+
+    /** As {@link #searchVector}, also over the files in {@code fileIds} (the caller's project's files). */
+    default List<VectorHit> searchVector(float[] query, String model, int dim, String owner, String agentId,
+                                         String projectId, List<String> fileIds, int limit) {
+        return searchVector(query, model, dim, owner, agentId, projectId, limit);
+    }
 
     /** Chunks of the current company that have no vector for {@code model} yet, for the backfill. */
     List<KnowledgeChunk> missingVectors(String model, int limit);

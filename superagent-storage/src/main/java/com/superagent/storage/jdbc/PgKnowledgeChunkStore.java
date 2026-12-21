@@ -131,15 +131,22 @@ public class PgKnowledgeChunkStore implements KnowledgeChunkStore {
     @Override
     public List<VectorHit> searchVector(float[] query, String model, int dim, String owner, String agentId,
                                         String projectId, int limit) {
+        return searchVector(query, model, dim, owner, agentId, projectId, List.of(), limit);
+    }
+
+    @Override
+    public List<VectorHit> searchVector(float[] query, String model, int dim, String owner, String agentId,
+                                        String projectId, List<String> fileIds, int limit) {
         PGobject target = vector(query);
         return jdbc.query("SELECT c.*, 1 - (e.embedding <=> ?) AS score FROM knowledge_embedding e"
                         + " JOIN knowledge_chunk c ON c.company_id = e.company_id AND c.id = e.chunk_id"
                         + " WHERE e.company_id = ? AND e.model = ? AND e.dim = ?"
                         + " AND (c.owner = ? OR c.agent_id = ? OR c.project_id = ?"
+                        + " OR (c.source_type = 'file' AND c.source_id = ANY (?))"
                         + " OR (c.owner IS NULL AND c.agent_id IS NULL AND c.project_id IS NULL))"
                         + " ORDER BY e.embedding <=> ? LIMIT ?",
                 (rs, n) -> new VectorHit(mapper.mapRow(rs, n), rs.getDouble("score")),
-                target, TenantSchema.company(), model, dim, owner, agentId, projectId, target, limit);
+                target, TenantSchema.company(), model, dim, owner, agentId, projectId, ids(fileIds), target, limit);
     }
 
     @Override
@@ -173,18 +180,29 @@ public class PgKnowledgeChunkStore implements KnowledgeChunkStore {
 
     @Override
     public List<KnowledgeChunk> search(String query, String owner, String agentId, String projectId, int limit) {
+        return search(query, owner, agentId, projectId, List.of(), limit);
+    }
+
+    @Override
+    public List<KnowledgeChunk> search(String query, String owner, String agentId, String projectId,
+                                       List<String> fileIds, int limit) {
         List<String> words = words(query);
         if (words.isEmpty()) {
             return List.of();
         }
-        List<KnowledgeChunk> all = matching(words, true, owner, agentId, projectId, limit);
+        List<KnowledgeChunk> all = matching(words, true, owner, agentId, projectId, fileIds, limit);
         // Nothing has every word: rank what has some of them, rather than answer nothing.
         return !all.isEmpty() || words.size() == 1 ? all
-                : matching(words, false, owner, agentId, projectId, limit);
+                : matching(words, false, owner, agentId, projectId, fileIds, limit);
+    }
+
+    /** The ids as a {@code text[]} parameter; an empty one matches nothing. */
+    private static String[] ids(List<String> fileIds) {
+        return fileIds == null ? new String[0] : fileIds.toArray(String[]::new);
     }
 
     private List<KnowledgeChunk> matching(List<String> words, boolean every, String owner, String agentId,
-                                          String projectId, int limit) {
+                                          String projectId, List<String> fileIds, int limit) {
         StringBuilder sql = new StringBuilder("SELECT * FROM knowledge_chunk WHERE company_id = ? ");
         List<Object> args = new ArrayList<>(List.of(TenantSchema.company()));
         if (every) {
@@ -204,9 +222,11 @@ public class PgKnowledgeChunkStore implements KnowledgeChunkStore {
             sql.append(") ");
         }
         // A chunk with no owner, agent or project is company-wide (synced external documents): everyone sees it.
+        // The files of the caller's project are theirs to search too, whoever they were indexed under.
         sql.append("AND (owner = ? OR agent_id = ? OR project_id = ?"
+                + " OR (source_type = 'file' AND source_id = ANY (?))"
                 + " OR (owner IS NULL AND agent_id IS NULL AND project_id IS NULL)) ");
-        args.addAll(Arrays.asList(owner, agentId, projectId));
+        args.addAll(Arrays.asList(owner, agentId, projectId, ids(fileIds)));
         if (!every) {
             // How many of the words a chunk carries, most first.
             sql.append("ORDER BY (");

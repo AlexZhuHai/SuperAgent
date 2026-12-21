@@ -14,11 +14,22 @@ import java.util.List;
  * @param textIndexed whether Chinese text search uses its 2-gram index (pg_bigm); false still answers, unindexed
  * @param chunks chunks in the built-in index
  * @param embedded how many of them have a vector for the current model (the rest wait for the backfill)
+ * @param endpointUrl the company's own embedding service, used in place of its API Keys; null when none is saved
+ * @param endpointModel the model asked of that service
  */
 public record KnowledgeEmbeddingDto(boolean configured, String model, String chosen, String defaultModel,
-                                    List<String> models, boolean textIndexed, long chunks, long embedded) {
+                                    List<String> models, boolean textIndexed, long chunks, long embedded,
+                                    String endpointUrl, String endpointModel) {
 
     /** A save: the chosen model; null or blank goes back to the default. */
     public record Set(String model) {
+    }
+
+    /**
+     * A save of the company's own embedding service: a blank url or model goes back to the company's API Keys.
+     *
+     * @param key the API key, encrypted before it is stored; blank keeps the saved one while the url stays the same
+     */
+    public record SetEndpoint(String url, String model, String key) {
     }
 }
