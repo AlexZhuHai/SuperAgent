@@ -58,6 +58,11 @@ tar -xzf superagent-<version>.tar.gz && cd superagent-<version>
 bin/superagent-start.sh          # "force" restarts; bin/superagent-stop.sh stops
 ```
 
+To upgrade, `bin/superagent-upgrade.sh superagent-<new version>.tar.gz` stops the server, keeps the current program (`libs/`, `bin/`,
+`config/application.yml`) in `backup/` (the last 3), puts the new one in and starts it; `config/superagent.env` and `data/` are left
+alone, and settings the new `superagent.env` has that yours doesn't are listed. The database moves forward on the first start: back it
+up first. `bin/superagent-upgrade.sh rollback` goes back to the program before.
+
 Open `http://<host>:18080` and choose **Register an organization**. Each organization has its own data and model keys (added on the **Models** page). `config/application.yml` overrides the built-in defaults on restart.
 
 ### Workers: where the agents run

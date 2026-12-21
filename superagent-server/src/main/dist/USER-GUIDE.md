@@ -215,7 +215,7 @@ Anything else you write is taken as feedback and handed to the developer. Note t
 | --- | --- |
 | Logs | `logs/superagent.log` (the app's log), `logs/console.out` (startup output) |
 | Restart | Windows: `bin\superagent-start.cmd force`; Linux: `bin/superagent-start.sh force` |
-| Upgrade | Stop it; replace `libs/superagent.jar` with the new version's; keep `config/` and `data/`; start it |
+| Upgrade | Linux: `bin/superagent-upgrade.sh superagent-<new version>.tar.gz` (stops it, keeps the current program in `backup/`, puts the new one in and starts it; `config/superagent.env` and `data/` stay as they are); `bin/superagent-upgrade.sh rollback` goes back. Windows: stop it, replace the whole `libs\` directory (`superagent.jar` and `superagent-worker.jar` together) with the new version's, keep `config\` and `data\`, start it |
 | Back up | The `superagent` database in PostgreSQL, plus the whole `data/` folder (its `secret.key` decrypts the stored keys; without it they can't be read) |
 | Uninstall | Stop it and delete the install folder; drop the `superagent` database when you no longer need the data |
 
