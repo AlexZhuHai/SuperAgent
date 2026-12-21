@@ -16,10 +16,11 @@ import java.util.List;
  * @param embedded how many of them have a vector for the current model (the rest wait for the backfill)
  * @param endpointUrl the company's own embedding service, used in place of its API Keys; null when none is saved
  * @param endpointModel the model asked of that service
+ * @param builtin whether the vectors come from the model that ships with the program (no service and no key set up)
  */
 public record KnowledgeEmbeddingDto(boolean configured, String model, String chosen, String defaultModel,
                                     List<String> models, boolean textIndexed, long chunks, long embedded,
-                                    String endpointUrl, String endpointModel) {
+                                    String endpointUrl, String endpointModel, boolean builtin) {
 
     /** A save: the chosen model; null or blank goes back to the default. */
     public record Set(String model) {

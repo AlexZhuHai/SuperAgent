@@ -33,6 +33,11 @@
       <groupId>com.superagent</groupId>
       <artifactId>superagent-runtime</artifactId>
     </dependency>
+    <!-- The embedding model that comes with the program, for an installation with no key and no embedding service. -->
+    <dependency>
+      <groupId>com.superagent</groupId>
+      <artifactId>superagent-embedding</artifactId>
+    </dependency>
     <!-- The company API key pool: the embedding calls use the same OpenAI-compatible endpoint and key. -->
     <dependency>
       <groupId>com.superagent</groupId>

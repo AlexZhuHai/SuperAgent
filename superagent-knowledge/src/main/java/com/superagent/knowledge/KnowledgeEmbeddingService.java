@@ -24,7 +24,8 @@ import java.util.Optional;
  * both a model and a key are there; without them the built-in base is searched by text only.
  *
  * <p>A company may instead name an embedding service of its own ({@link KnowledgeEmbeddingEndpoint}): then the address,
- * model and key all come from there and the pool is not asked.
+ * model and key all come from there and the pool is not asked. With neither that nor a key in the pool, the model that
+ * comes with the program serves them ({@link KnowledgeBuiltinEmbedding}), so one machine is enough.
  */
 @Component
 public class KnowledgeEmbeddingService {
@@ -64,6 +65,22 @@ public class KnowledgeEmbeddingService {
         this.endpoint = endpoint;
     }
 
+    private KnowledgeBuiltinEmbedding builtin; // optional: null in tests
+
+    @Autowired(required = false)
+    void setBuiltin(KnowledgeBuiltinEmbedding builtin) {
+        this.builtin = builtin;
+    }
+
+    /** Whether the model that comes with the program serves the vectors: nothing else can, and it is there. */
+    public boolean usesBuiltin() {
+        return builtin != null && own().isEmpty() && !poolCanServe() && builtin.available();
+    }
+
+    private boolean poolCanServe() {
+        return poolModel() != null && keys != null && keys.openAiCredential().isPresent();
+    }
+
     /** The company's own embedding service, when it saved one. */
     private Optional<KnowledgeEmbeddingEndpoint.Config> own() {
         return endpoint == null ? Optional.empty() : endpoint.config();
@@ -98,6 +115,11 @@ public class KnowledgeEmbeddingService {
         if (own.isPresent()) {
             return own.get().model();
         }
+        return usesBuiltin() ? KnowledgeBuiltinEmbedding.MODEL : poolModel();
+    }
+
+    /** The model asked of the key pool: the chosen one, else the default. */
+    private String poolModel() {
         String chosen = chosenModel();
         return chosen != null ? chosen : defaultModel();
     }
@@ -112,6 +134,9 @@ public class KnowledgeEmbeddingService {
         var own = own();
         if (own.isPresent()) {
             return Optional.of(new Config(own.get().model()));
+        }
+        if (usesBuiltin()) {
+            return Optional.of(new Config(KnowledgeBuiltinEmbedding.MODEL));
         }
         String model = model();
         if (model == null || keys == null || keys.openAiCredential().isEmpty()) {
@@ -134,8 +159,19 @@ public class KnowledgeEmbeddingService {
         return embedAll(List.of(text)).vectors().get(0);
     }
 
+    /**
+     * The embedding of what someone searches with. A service is asked as for any text; the model that comes with the
+     * program tells a search from what is searched, and ranks poorly when it isn't told.
+     */
+    public EmbeddingResult embedQuery(String text) {
+        return usesBuiltin() ? new EmbeddingResult(builtin.embed(List.of(text), true), 0) : embedAll(List.of(text));
+    }
+
     /** Embeddings for several texts, in the same order; one request when the endpoint allows it. */
     public EmbeddingResult embedAll(List<String> texts) {
+        if (usesBuiltin()) {
+            return new EmbeddingResult(texts.isEmpty() ? List.of() : builtin.embed(texts, false), 0);
+        }
         String model = model();
         if (model == null) {
             throw new IllegalStateException("没有可用的 embedding 模型");

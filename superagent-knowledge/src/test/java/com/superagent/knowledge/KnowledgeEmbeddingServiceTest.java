@@ -172,6 +172,37 @@ class KnowledgeEmbeddingServiceTest {
     }
 
     @Test
+    void theModelThatComesWithTheProgramServesOnlyWhenNothingElseCan() {
+        java.util.List<String> asked = new java.util.ArrayList<>();
+        KnowledgeBuiltinEmbedding builtin = new KnowledgeBuiltinEmbedding(true, "unused", 1) {
+            @Override public synchronized boolean available() { return true; }
+            @Override public List<float[]> embed(List<String> texts, boolean asQuery) {
+                asked.add((asQuery ? "query:" : "passage:") + texts.get(0));
+                return texts.stream().map(t -> new float[]{0.5f, 0.5f}).toList();
+            }
+        };
+        service.setBuiltin(builtin);
+        KnowledgeEmbeddingEndpoint own = new KnowledgeEmbeddingEndpoint(settings, Embeddings.cipher());
+        service.setEndpoint(own);
+
+        // The pool has a key and a model: it serves, as before.
+        assertThat(service.usesBuiltin()).isFalse();
+        assertThat(service.embed("x")).containsExactly(0.1f, 0.2f);
+
+        keyRows = List.of(); // one machine, no key, no service: the built-in model, at no cost, told what is a search
+        assertThat(service.config()).get().satisfies(c -> assertThat(c.model()).isEqualTo(KnowledgeBuiltinEmbedding.MODEL));
+        assertThat(service.embedAll(List.of("部署步骤"))).satisfies(r -> assertThat(r.tokens()).isZero());
+        service.embedQuery("怎么部署");
+        assertThat(asked).containsExactly("passage:部署步骤", "query:怎么部署");
+
+        // A service of the company's own comes first.
+        own.save("http://127.0.0.1:" + server.getAddress().getPort() + "/v1", "bge-m3", null);
+        assertThat(service.usesBuiltin()).isFalse();
+        assertThat(service.model()).isEqualTo("bge-m3");
+        assertThat(service.embed("x")).containsExactly(0.1f, 0.2f);
+    }
+
+    @Test
     void severalTextsComeBackInOrder() {
         response = "{\"data\":[{\"embedding\":[1,0]},{\"embedding\":[0,1]}]}";
         assertThat(service.embedAll(List.of("一", "二")).vectors()).containsExactly(new float[]{1, 0}, new float[]{0, 1});
