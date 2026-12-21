@@ -35,6 +35,15 @@ jobs:
       startsWith(github.event.pull_request.title, 'release:')
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    # The tests run on a real PostgreSQL (PgTestDb): at 127.0.0.1:5432, with pgvector.
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 20
     env:
       PUBLISH: ${{ github.event_name == 'push' }}
     steps:
@@ -86,6 +95,15 @@ jobs:
             echo "date=$(date -u +%Y-%m-%d)"
           } >> "$GITHUB_OUTPUT"
           echo "Release $version (prerelease: $prerelease, publish: $PUBLISH)"
+
+      # What PgTestDb expects by default: a role that may create databases but is no superuser, and the vector
+      # extension (only a superuser can create it) in template1, so every test database starts with it.
+      - name: Test database
+        run: |
+          docker exec ${{ job.services.postgres.id }} psql -U postgres -v ON_ERROR_STOP=1 \
+            -c "CREATE ROLE superagent LOGIN CREATEDB"
+          docker exec ${{ job.services.postgres.id }} psql -U postgres -v ON_ERROR_STOP=1 -d template1 \
+            -c "CREATE EXTENSION IF NOT EXISTS vector"
 
       - name: Build, test and package
         run: mvn -B -ntp clean install -PreleaseTgz
