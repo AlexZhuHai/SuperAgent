@@ -171,7 +171,8 @@ const chatImages = imageAttacher({
 
 el.composer.addEventListener("submit", async e => {
   e.preventDefault();
-  if (streaming || liveWatch) { stopGeneration(); return; }
+  // Stop: our own reply, or our own turn we re-attached to. Someone else's running turn doesn't stop us: we queue.
+  if (streaming || (liveWatch && liveWatch.mine)) { stopGeneration(); return; }
   if (noChatModel) { showToast(L(isAdmin ? "chat.noModelAdmin" : "chat.noModelUser"), true); return; }
   const text = el.input.value.trim();
   if (!text && chatImages.count() === 0) return;
@@ -196,7 +197,7 @@ el.input.addEventListener("input", autoGrow);
 el.input.addEventListener("keydown", e => {
   if (e.key !== "Enter" || !(e.metaKey || e.ctrlKey) || e.isComposing) return;
   e.preventDefault();
-  if (!streaming && !liveWatch) el.composer.requestSubmit(); // while a reply streams the button means Stop: don't stop by accident
+  if (!streaming && !(liveWatch && liveWatch.mine)) el.composer.requestSubmit(); // while a reply streams the button means Stop: don't stop by accident
 });
 // Off a Mac the key is Ctrl: say so in the send button's tooltip.
 if (!/Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent)) {

@@ -194,6 +194,7 @@ const sel = {
   qoderCredit: document.getElementById("sfQoderCredit"),
   publicUrl: document.getElementById("sfPublicUrl"),
   chatMaxToolCalls: document.getElementById("sfChatMaxToolCalls"),
+  chatMaxMinutes: document.getElementById("sfChatMaxMinutes"),
   inboxQuiet: document.getElementById("sfInboxQuiet"),
   inboxDigest: document.getElementById("sfInboxDigest"),
   inboxUpgradeNotify: document.getElementById("sfInboxUpgradeNotify"),
@@ -328,6 +329,7 @@ async function loadQuotaPage() {
 async function loadChatTasksPage() {
   await loadSystemSettings();
   sel.chatMaxToolCalls.value = systemSettings.chatTurnMaxToolCalls ?? 0;
+  sel.chatMaxMinutes.value = systemSettings.chatTurnMaxMinutes ?? 10;
   sel.docStyleOn.checked = systemSettings.docStyleOn !== false;
   fillDocStyleSkills(systemSettings.docStyleSkill || "");
   loadPluginSettings();
@@ -724,6 +726,7 @@ sel.chatSave.addEventListener("click", async () => {
   try {
     await patchSettings({
       chatTurnMaxToolCalls: sel.chatMaxToolCalls.value === "" ? null : Number(sel.chatMaxToolCalls.value),
+      chatTurnMaxMinutes: sel.chatMaxMinutes.value === "" ? null : Number(sel.chatMaxMinutes.value),
       docStyleOn: sel.docStyleOn.checked,
       docStyleSkill: sel.docStyleSkill.value,
     });

@@ -174,8 +174,8 @@ async function pollLive() {
 
 async function watchLiveTurn(agent, live) {
   const abort = new AbortController();
-  liveWatch = { agent, abort };
   const mine = live.by === currentUserId;
+  liveWatch = { agent, abort, mine };
   await selectSession(activeSessionId); // shows the message that started the turn
   if (activeAgent !== agent) { liveWatch = null; return; }
   const handles = addAssistantBubble();
@@ -183,9 +183,10 @@ async function watchLiveTurn(agent, live) {
   head.className = "live-head";
   head.textContent = mine ? L("chat.resuming") : L("co.liveBy", { name: live.byName });
   handles.text.closest(".bubble").prepend(head);
-  el.input.disabled = true;
+  // Our own turn: wait for it (the button stops it). Someone else's: what we send now waits in line for it.
+  el.input.disabled = mine;
   el.input.placeholder = mine ? L("chat.resumingPh") : L("co.waitFor", { name: live.byName });
-  setSendButtonStop(true);
+  setSendButtonStop(mine);
   scrollToBottomSoon();
   try {
     const resp = await fetch("/api/v1/sessions/" + activeSessionId + "/live/stream", { signal: abort.signal });
@@ -195,6 +196,7 @@ async function watchLiveTurn(agent, live) {
   handles.text.classList.remove("is-streaming");
   liveWatch = null;
   if (abort.signal.aborted) return; // stopLiveWatch already restored the composer
+  if (streaming) return; // our own message, sent meanwhile, runs next: its stream owns the composer and reloads after
   el.input.disabled = false;
   el.input.placeholder = L("chat.composer");
   setSendButtonStop(false);

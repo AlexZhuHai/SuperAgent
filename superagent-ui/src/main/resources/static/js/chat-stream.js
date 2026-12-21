@@ -73,6 +73,10 @@ async function sendMessage(text, images, imageUrls, fileIds, fileNames) {
     }
     requestAccepted = true;
     await consumeSse(resp, handles);
+    if (handles.unqueued) {
+      if (!el.input.value) el.input.value = text;
+      showLocalError = true;
+    }
   } catch (e) {
     if (me.detached) return; // the user opened another agent: the reply carries on without this page
     handles.text.classList.remove("is-streaming");
@@ -129,7 +133,30 @@ function handleFrame(frame, handles) {
   if (!dataLine) return;
   let ev;
   try { ev = JSON.parse(dataLine.slice(5).trim()); } catch (e) { return; }
+  if (handles.queued && ev.type !== "queued" && ev.type !== "unqueued") { // our turn has come
+    handles.queued = false;
+    handles.text.classList.remove("is-queued");
+    handles.text.dataset.md = "";
+    handles.text.textContent = "";
+  }
   switch (ev.type) {
+    case "queued": {
+      // Another member's turn runs: ours starts when it (and those ahead of us) end. Nothing is saved until then.
+      let q = {};
+      try { q = JSON.parse(ev.payload || "{}"); } catch (e) { /* keep the plain note */ }
+      handles.queued = true;
+      handles.text.classList.add("is-queued");
+      handles.text.textContent = q.ahead > 0 ? L("co.queuedAhead", { name: q.by || "", n: q.ahead })
+        : L("co.queued", { name: q.by || "" });
+      break;
+    }
+    case "unqueued":
+      // Taken out of line (stopped, or the server is restarting): it was never sent, so the text comes back.
+      handles.unqueued = true;
+      handles.text.classList.remove("is-streaming", "is-queued");
+      handles.text.classList.add("is-error");
+      handles.text.textContent = ev.payload || L("co.busy");
+      break;
     case "thinking":
       handles.thinking.hidden = false;
       handles.thinking.open = true;
