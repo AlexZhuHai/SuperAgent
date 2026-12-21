@@ -785,7 +785,24 @@ function mcChoices(w, o) {
     code.title = d;
     dirs.appendChild(code);
   });
-  row(L("mc.dirsLabel"), dirs, L("mc.allowedDirsHint"));
+  if (info.allowedDirsFile) {
+    // Added on the computer itself, in this file: the platform can't widen where runs go there.
+    const how = mcNode("div", "mc-card__sub", L("mc.allowedDirsFileHint"));
+    const file = mcNode("div", "mc-dirs");
+    const path = mcNode("code", "", info.allowedDirsFile);
+    path.title = info.allowedDirsFile;
+    const copy = mcNode("button", "btn btn--ghost btn--sm", L("mc.allowedDirsCopy"));
+    copy.type = "button";
+    copy.addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText(info.allowedDirsFile); showToast(L("wk.copied")); }
+      catch (e) { showToast(e.message, true); }
+    });
+    file.append(path, copy);
+    dirs.append(how, file);
+    row(L("mc.dirsLabel"), dirs);
+  } else {
+    row(L("mc.dirsLabel"), dirs, L("mc.allowedDirsHint"));
+  }
   const save = async () => {
     try {
       await kbJson(await fetch("/api/v1/my-computers/" + encodeURIComponent(w.id) + "/options", {

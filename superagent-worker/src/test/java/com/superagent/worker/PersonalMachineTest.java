@@ -31,6 +31,21 @@ class PersonalMachineTest {
         assertThat(PersonalMachine.idleAfter("x")).isEqualTo(Duration.ofMinutes(10));
     }
 
+    /** Its owner adds directories in a file on the computer: offered once with how to, then read line by line. */
+    @Test
+    void theOwnerAddsDirectoriesInAFileOnTheComputer(@TempDir Path data) throws Exception {
+        Path file = PersonalMachine.allowedDirsFile(data);
+        assertThat(PersonalMachine.allowedDirsIn(file)).as("not there yet").isEmpty();
+        PersonalMachine.offerAllowedDirsFile(file);
+        assertThat(Files.readString(file)).contains("#");
+        assertThat(PersonalMachine.allowedDirsIn(file)).as("only how to use it").isEmpty();
+
+        Files.writeString(file, Files.readString(file) + "\n/home/ada/code\n  \n/srv/app/../data  \n");
+        assertThat(PersonalMachine.allowedDirsIn(file)).containsExactly(Path.of("/home/ada/code"), Path.of("/srv/data"));
+        PersonalMachine.offerAllowedDirsFile(file);
+        assertThat(PersonalMachine.allowedDirsIn(file)).as("an existing one is kept").hasSize(2);
+    }
+
     @Test
     void runsAndWorkspaceCallsOutsideTheAllowedDirectoriesAreRefused(@TempDir Path tmp) throws Exception {
         Path workspaces = Files.createDirectories(tmp.resolve("workspaces"));

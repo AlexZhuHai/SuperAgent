@@ -52,6 +52,48 @@ final class PersonalMachine {
         return List.copyOf(dirs);
     }
 
+    /** The file on the computer where its owner lists more directories runs may work in, one per line. */
+    static Path allowedDirsFile(Path dataDir) {
+        return dataDir.resolve("allowed-dirs.txt");
+    }
+
+    /**
+     * The directories listed in {@code file} (blank lines and {@code #} comments skipped); none when it isn't there.
+     * Only someone at the computer edits it: the control plane never writes outside the workspaces.
+     */
+    static List<Path> allowedDirsIn(Path file) {
+        List<Path> dirs = new ArrayList<>();
+        try {
+            if (Files.isRegularFile(file)) {
+                for (String line : Files.readAllLines(file, java.nio.charset.StandardCharsets.UTF_8)) {
+                    String d = line.strip();
+                    if (!d.isEmpty() && !d.startsWith("#")) {
+                        dirs.add(Path.of(d).toAbsolutePath().normalize());
+                    }
+                }
+            }
+        } catch (IOException | RuntimeException e) {
+            log.warn("could not read {}: {}", file, e.getMessage());
+        }
+        return List.copyOf(dirs);
+    }
+
+    /** Writes an empty list with how to use it, so the owner finds it; an existing one is left as it is. */
+    static void offerAllowedDirsFile(Path file) {
+        if (Files.exists(file)) {
+            return;
+        }
+        try {
+            Files.writeString(file, """
+                    # Folders SuperAgent's agents may work in on this computer, besides its own workspaces.
+                    # One folder per line, e.g. D:\\projects\\app  or  /home/me/code. Lines starting with # are ignored.
+                    # 每行一个目录，例如 D:\\projects\\app。保存后几秒内生效，不用重启。
+                    """, java.nio.charset.StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            log.warn("could not create {}: {}", file, e.getMessage());
+        }
+    }
+
     /** Whether {@code path} is one of {@code roots} or under one. */
     static boolean within(Path path, List<Path> roots) {
         Path p = path.toAbsolutePath().normalize();
