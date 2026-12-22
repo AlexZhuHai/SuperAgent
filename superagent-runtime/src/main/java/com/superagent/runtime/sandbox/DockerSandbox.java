@@ -307,6 +307,11 @@ final class DockerSandbox implements Sandbox {
         });
     }
 
+    /** How many warm containers are ready to start; one being made counts only once its {@code docker create} is back. */
+    int warmReady() {
+        return warm.size();
+    }
+
     /** {@code docker create} of a warm container: the run's mounts and limits; its entry reads the run from its slot. */
     private List<String> createCommand(String name, Path slot, List<RunView.Mount> mounts, Path workdir, Egress e) {
         List<String> args = new ArrayList<>(List.of(docker, "create", "--rm", "-i", "--init", "--name", name,
